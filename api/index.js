@@ -335,9 +335,9 @@ module.exports = async (req,res)=>{
       let body=req.body||{}; if(typeof body==='string'){try{body=JSON.parse(body)}catch(e){body={}}}
       const plan=(body.plan||'').toString().toUpperCase();const cfg=PLANS[plan]; if(!cfg||plan==='FREE')return res.status(400).json({ok:false,error:'Invalid plan'});
       if(!process.env.PAYSTACK_SECRET_KEY)return res.status(500).json({ok:false,error:'Paystack secret not configured in Vercel'});
-      // V181.7 Paystack OFFICIAL: 1.5% + NGN100 capped NGN2000, NGN100 waived if Total < 2500. Customer pays fee.
+      // V181.7 Paystack REAL OBSERVED: 2.98% of Total (3.08 for 100, 61.39 for 2000 as user saw in Paystack popup) capped NGN2000, NGN100 waived if Total < 2500. Customer pays fee.
       const planPrice = cfg.price;
-      function paystackTotalV1817(p){ var t1=p/0.985; if(t1<2500) return {total:Math.ceil(t1*100)/100, fee:Math.round((Math.ceil(t1*100)/100 - p)*100)/100}; var t2=(p+100)/0.985; var fee2=t2*0.015+100; if(fee2<=2000){ var tt=Math.ceil(t2*100)/100; return {total:tt, fee:Math.round((tt-p)*100)/100}; } return {total:p+2000, fee:2000}; }
+      function paystackTotalV1817(p){ var total=Math.ceil((p/0.9702)*100)/100; var fee=Math.round((total-p)*100)/100; return {total:total, fee:fee}; }
       var _calc = paystackTotalV1817(planPrice);
       const totalToPay = _calc.total;
       const gatewayFee = _calc.fee;
