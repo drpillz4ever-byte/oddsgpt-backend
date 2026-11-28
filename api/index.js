@@ -66,7 +66,7 @@ async function getUser(req){
   }catch(e){ return null; }
 }
 
-// ---- V181-REQUIRED-CORRECTIONS-FINAL POOL-ONCE + ASK AI ----
+// ---- V181-REQUIRED-CORRECTIONS POOL-ONCE + ASK AI ----
 // Pool = fixtures+odds for one date, fetched once, cached in memory + Supabase daily_slips pool row.
 // getPoolForDates(dates[]) returns combined candidates for those dates, all future kickoff, distinct fixtures enforced at pick time.
 // Max 7 days: dates must be within today..today+7, else rejected.
@@ -198,7 +198,7 @@ function v181ValidateFreeGame(games){
   if(!one.length) return null;
   const g = one[0];
   const odd = parseFloat(g.odd || g.odds || g.combined || 0);
-  if(!(odd >= 1.50 && odd <= 2.00)) return null;
+  if(!(odd >= 1.50 && odd <= 2.00)) return null; // reject, do not publish
   g.combined = String(odd.toFixed(2));
   g.odd = g.combined;
   return {games:one, combined:g.combined};
@@ -207,6 +207,8 @@ async function v181SaveFreeSlip(date, validated, source){
   try{
     const g = validated.games[0];
     const row = {date, games: validated.games, combined: validated.combined, slip: validated.games, bookmaker: g.bookmaker||g.book||'Marathon Bet', selected_at: new Date().toISOString(), source: source||'cron-10am'};
+    // Upsert: delete existing for date first to prevent duplicates, then insert
+    // Use supaPost with on_conflict via query? Simpler: check existing, if exists do PATCH, else POST
     const ex = await supaGet('daily_slips?date=eq.'+date+'&select=*&limit=1');
     if(ex && ex.length){ await supaPatch('daily_slips?date=eq.'+date, row); return row; }
     await supaPost('daily_slips', row); return row;
@@ -221,8 +223,8 @@ async function fetchRealFreeGames(force){
   if(!force && __memCache.date===today && __memCache.games && __memCache.games.length) return {ok:true,date:today,serverDate:today,serverNow:new Date().toISOString(),serverTimeMs:Date.now(),nextChangeMs:nextSlipChangeMs(),games:__memCache.games,combined:__memCache.combined,plan:'FREE',cached:true,source:'memory'};
   // 1) SUPABASE cache: same slip for everyone (skip if force)
   const cached=!force ? await supaGet('daily_slips?date=eq.'+today+'&select=*&limit=1') : null;
-  if(cached && cached.length && cached[0].games){
-    try{const g=typeof cached[0].games==='string'?JSON.parse(cached[0].games):cached[0].games; if(g && g.length){ __memCache={date:today,games:g,combined:cached[0].combined||'-',at:Date.now()}; return {ok:true,date:today,serverDate:today,serverNow:new Date().toISOString(),serverTimeMs:Date.now(),nextChangeMs:nextSlipChangeMs(),games:g,combined:cached[0].combined||'-',plan:'FREE',cached:true,source:'supabase'};}}catch(e){}
+  if(cached && cached.length && (cached[0].games || cached[0].slip)){
+    try{const _raw=cached[0].games||cached[0].slip; const g=typeof _raw==='string'?JSON.parse(_raw):_raw; const _games = Array.isArray(g)?g:(g && g.games?g.games:g); const _combined = cached[0].combined || (g && g.combined) || '-'; if(_games && _games.length){ __memCache={date:today,games:_games,combined:_combined,at:Date.now()}; return {ok:true,date:today,serverDate:today,serverNow:new Date().toISOString(),serverTimeMs:Date.now(),nextChangeMs:nextSlipChangeMs(),games:_games,combined:_combined,plan:'FREE',cached:true,source:'supabase'};}}catch(e){}
   }
   // V171: if quota already hit in last 6h, do NOT call API again - go straight to last saved slip
   if(Date.now() < __quotaExhaustedUntil){ try{ const last = await supaGet('daily_slips?order=date.desc&limit=1&select=*'); if(last && last.length && last[0].games){ const gg=typeof last[0].games==='string'?JSON.parse(last[0].games):last[0].games; if(gg && gg.length) return {ok:true,date:today,serverDate:today,serverNow:new Date().toISOString(),serverTimeMs:Date.now(),nextChangeMs:nextSlipChangeMs(),games:gg,combined:last[0].combined||'-',plan:'FREE',cached:true,source:'last-day-fallback',quotaExhausted:true}; } }catch(e){} }
@@ -333,11 +335,17 @@ module.exports = async (req,res)=>{
       let body=req.body||{}; if(typeof body==='string'){try{body=JSON.parse(body)}catch(e){body={}}}
       const plan=(body.plan||'').toString().toUpperCase();const cfg=PLANS[plan]; if(!cfg||plan==='FREE')return res.status(400).json({ok:false,error:'Invalid plan'});
       if(!process.env.PAYSTACK_SECRET_KEY)return res.status(500).json({ok:false,error:'Paystack secret not configured in Vercel'});
+      // V181.7 Paystack OFFICIAL: 1.5% + NGN100 capped NGN2000, NGN100 waived if Total < 2500. Customer pays fee.
+      const planPrice = cfg.price;
+      function paystackTotalV1817(p){ var t1=p/0.985; if(t1<2500) return {total:Math.ceil(t1*100)/100, fee:Math.round((Math.ceil(t1*100)/100 - p)*100)/100}; var t2=(p+100)/0.985; var fee2=t2*0.015+100; if(fee2<=2000){ var tt=Math.ceil(t2*100)/100; return {total:tt, fee:Math.round((tt-p)*100)/100}; } return {total:p+2000, fee:2000}; }
+      var _calc = paystackTotalV1817(planPrice);
+      const totalToPay = _calc.total;
+      const gatewayFee = _calc.fee;
       const reference='ODD-'+Date.now()+'-'+Math.floor(Math.random()*100000);
-      const init=await fetch('https://api.paystack.co/transaction/initialize',{method:'POST',headers:{Authorization:'Bearer '+process.env.PAYSTACK_SECRET_KEY,'Content-Type':'application/json'},body:JSON.stringify({email:user.email,amount:cfg.price*100,reference,callback_url:'https://oddsgpt.com.ng/',metadata:{plan,user_id:user.id}})});
+      const init=await fetch('https://api.paystack.co/transaction/initialize',{method:'POST',headers:{Authorization:'Bearer '+process.env.PAYSTACK_SECRET_KEY,'Content-Type':'application/json'},body:JSON.stringify({email:user.email,amount:Math.round(totalToPay*100),reference,callback_url:'https://oddsgpt.com.ng/',metadata:{plan,user_id:user.id,plan_price:planPrice,gateway_fee:gatewayFee,total:totalToPay}})});
       const data=await init.json(); if(!data.status) return res.status(400).json({ok:false,error:data.message||'Paystack init failed'});
-      try{ await supaPost('payments',{email:user.email,plan,amount:cfg.price,reference, payment_id:'PAY-'+reference, paystack_transaction_id:null, status:'pending', created_at:new Date().toISOString()}); }catch(e){}
-      return res.json({ok:true,publicKey:process.env.PAYSTACK_PUBLIC_KEY,amount:cfg.price,reference,authorization_url:data.data.authorization_url,days:cfg.days});
+      try{ await supaPost('payments',{email:user.email,plan,amount:totalToPay,reference, payment_id:'PAY-'+reference, paystack_transaction_id:null, status:'pending', created_at:new Date().toISOString()}); }catch(e){}
+      return res.json({ok:true,publicKey:process.env.PAYSTACK_PUBLIC_KEY,amount:totalToPay,planPrice:planPrice,gatewayFee:gatewayFee,total:totalToPay,reference,authorization_url:data.data.authorization_url,days:cfg.days});
     }
     if(endpoint==='paystack-verify'){
       let body=req.body||{}; if(typeof body==='string'){try{body=JSON.parse(body)}catch(e){body={}}}
@@ -346,15 +354,19 @@ module.exports = async (req,res)=>{
       const data=await v.json(); if(!data.status||data.data.status!=='success') return res.status(400).json({ok:false,error:'Payment not verified'});
       const plan=(data.data.metadata?.plan||'').toUpperCase(); const cfg=PLANS[plan]||{days:1};
       const email=(data.data.customer?.email||body.email||'').toString(); const userId=(data.data.metadata?.user_id||'').toString();
-      const _existingPay = await supaGet('payments?reference=eq.'+encodeURIComponent(ref)+'&select=*&limit=1'); if(_existingPay && _existingPay.length) return res.json({ok:true,plan,expiresAt:new Date().toISOString(),amount:data.data.amount/100,paymentId:_existingPay[0].payment_id,reference:ref,duplicate:true}); const payId=genPayId(); const amount=data.data.amount/100;
+      const _existingPay = await supaGet('payments?reference=eq.'+encodeURIComponent(ref)+'&select=*&limit=1');
+      if(_existingPay && _existingPay.length && _existingPay[0].status==='success'){ return res.json({ok:true,plan,expiresAt:new Date().toISOString(),amount:data.data.amount/100,paymentId:_existingPay[0].payment_id,reference:ref,paystack_transaction_id:_existingPay[0].paystack_transaction_id||null,duplicate:true,note:'Already credited - not credited twice.'}); }
+      if(data.data.status!=='success'){ try{ if(_existingPay && _existingPay.length) await supaPatch('payments?reference=eq.'+encodeURIComponent(ref),{status:'failed',paystack_transaction_id:String(data.data.id||'')}); }catch(e){} return res.status(400).json({ok:false,error:'Payment not verified - not credited.'}); } const payId = (_existingPay && _existingPay.length && _existingPay[0].payment_id) ? _existingPay[0].payment_id : genPayId(); const amount=data.data.amount/100; try{ if(_existingPay && _existingPay.length) await supaPatch('payments?reference=eq.'+encodeURIComponent(ref),{status:'success',paystack_transaction_id:String(data.data.id||''),amount}); else await supaPost('payments',{email,plan,amount,reference,payment_id:payId,paystack_transaction_id:String(data.data.id||''),status:'success',created_at:new Date().toISOString()}); }catch(e){}
       const sub=await grantSubscription(email, userId, plan, ref, payId, amount);
-      return res.json({ok:true,plan,expiresAt:sub.expiresAt,amount,paymentId:payId,reference:ref,slips_left:sub.slips_left});
+      return res.json({ok:true,plan,expiresAt:sub.expiresAt,amount,paymentId:payId,reference:ref,paystack_transaction_id:String(data.data.id||''),slips_left:sub.slips_left});
     }
     if(endpoint==='paystack-webhook'){
       // Paystack webhook: charge.success -> grant even if user closed popup. Verify via Paystack verify call.
       let body=req.body||{}; if(typeof body==='string'){try{body=JSON.parse(body)}catch(e){body={}}}
-      const ev=body.event||''; const ref=body.data?.reference||''; if(ev!=='charge.success'||!ref) return res.json({ok:true,ignored:true});
-      try{ const v=await fetch('https://api.paystack.co/transaction/verify/'+encodeURIComponent(ref),{headers:{Authorization:'Bearer '+process.env.PAYSTACK_SECRET_KEY}}); const data=await v.json(); if(data.status&&data.data.status==='success'){ const plan=(data.data.metadata?.plan||'').toUpperCase(); const email=(data.data.customer?.email||'').toString(); const userId=(data.data.metadata?.user_id||'').toString(); await grantSubscription(email,userId,plan,ref,genPayId(),data.data.amount/100); } }catch(e){}
+      const ev=body.event||''; const ref=body.data?.reference||''; if(!ref) return res.json({ok:true,ignored:true});
+      if(ev==='charge.failed'||ev==='charge.abandoned'){ try{ await supaPatch('payments?reference=eq.'+encodeURIComponent(ref),{status:'failed'}); }catch(e){} return res.json({ok:true,webhook:true,status:'failed'}); }
+      if(ev!=='charge.success') return res.json({ok:true,ignored:true});
+      try{ const v=await fetch('https://api.paystack.co/transaction/verify/'+encodeURIComponent(ref),{headers:{Authorization:'Bearer '+process.env.PAYSTACK_SECRET_KEY}}); const data=await v.json(); if(data.status&&data.data.status==='success'){ const _exW = await supaGet('payments?reference=eq.'+encodeURIComponent(ref)+'&select=*&limit=1'); if(_exW && _exW.length && _exW[0].status==='success') return res.json({ok:true,webhook:true,duplicate:true}); const plan=(data.data.metadata?.plan||'').toUpperCase(); const email=(data.data.customer?.email||'').toString(); const userId=(data.data.metadata?.user_id||'').toString(); const _payIdW = (_exW && _exW.length && _exW[0].payment_id) ? _exW[0].payment_id : genPayId(); try{ if(_exW && _exW.length) await supaPatch('payments?reference=eq.'+encodeURIComponent(ref),{status:'success',paystack_transaction_id:String(data.data.id||'')}); else await supaPost('payments',{email,plan,amount:data.data.amount/100,reference,payment_id:_payIdW,paystack_transaction_id:String(data.data.id||''),status:'success',created_at:new Date().toISOString()}); }catch(e){} await grantSubscription(email,userId,plan,ref,_payIdW,data.data.amount/100); } }catch(e){}
       return res.json({ok:true,webhook:true});
     }
     // ---- ADMIN (hidden, ADMIN_EMAILS only) ----
@@ -364,7 +376,7 @@ module.exports = async (req,res)=>{
     if(endpoint==='my-history'){ const user=await getUser(req); if(!user) return res.status(401).json({ok:false,error:'Login first'}); const rows=await supaGet('payments?email=eq.'+encodeURIComponent(user.email)+'&select=*&order=created_at.desc&limit=20'); return res.json({ok:true,history:rows||[]}); }
     if(endpoint==='forgot-password'){ let body=req.body||{}; if(typeof body==='string'){try{body=JSON.parse(body)}catch(e){body={}}} const email=(body.email||'').toString(); if(!email) return res.status(400).json({ok:false,error:'Email required'}); return res.json({ok:true,message:'If this email exists, a reset link has been sent. Check inbox + spam. Link expires in 1 hour.',note:'Frontend uses Supabase resetPasswordForEmail with redirect to https://www.oddsgpt.com.ng/?reset=true'}); }
 
-    // V181-REQUIRED-CORRECTIONS-FINAL: NO admin-as-customer bypass. NO fake SportyBet hash. Real code = admin pastes real code from SportyBet app.
+    // V181-REQUIRED-CORRECTIONS: NO admin-as-customer bypass. NO fake SportyBet hash. Real code = admin pastes real code from SportyBet app.
     if(endpoint==='admin-games'){ const user=await getUser(req); if(!user||!isAdminUser(user)) return res.status(403).json({ok:false,error:'Admin only'}); const pool=await supaGet('pools?select=*&order=created_at.desc&limit=1'); const slip=await supaGet('daily_slips?select=*&order=created_at.desc&limit=5'); const codes=await supaGet('booking_codes?select=*&order=created_at.desc&limit=10'); return res.json({ok:true,pool:pool||[],freeSlips:slip||[],bookingCodes:codes||[]}); }
     if(endpoint==='admin-fix-access'){ const user=await getUser(req); if(!user||!isAdminUser(user)) return res.status(403).json({ok:false,error:'Admin only'}); let body=req.body||{}; if(typeof body==='string'){try{body=JSON.parse(body)}catch(e){body={}}} const email=(body.email||'').toString(); const action=(body.action||'grant').toString(); const plan=(body.plan||'DAILY HUSTLE').toString(); const days=parseInt(body.days||1)||1; if(!email) return res.status(400).json({ok:false,error:'Email required'}); const exp=new Date(Date.now()+days*864e5).toISOString(); if(action==='revoke'){ try{ await supaPost('subscriptions',{email,plan:plan+'_REVOKED',status:'revoked',expires_at:new Date().toISOString()}); }catch(e){} return res.json({ok:true,action:'revoked',email}); } if(action==='extend'){ try{ await supaPost('subscriptions',{email,plan,status:'active',expires_at:exp}); }catch(e){} return res.json({ok:true,action:'extended',email,plan,expiresAt:exp}); } const payId=genPayId(); try{ await supaPost('payments',{payment_id:payId,email,plan,amount:0,reference:'ADMIN-GRANT-'+payId,status:'success'}); await supaPost('subscriptions',{email,plan,status:'active',expires_at:exp}); }catch(e){} return res.json({ok:true,action:'granted',email,plan,paymentId:payId,expiresAt:exp}); }
     if(endpoint==='admin-paste-sportybet-code'){ const user=await getUser(req); if(!user||!isAdminUser(user)) return res.status(403).json({ok:false,error:'Admin only'}); let body=req.body||{}; if(typeof body==='string'){try{body=JSON.parse(body)}catch(e){body={}}} const code=(body.code||'').toString().trim().toUpperCase(); const slipId=(body.slipId||'today').toString(); const games=(body.games||'').toString().slice(0,2000); if(!code||code.length<4) return res.status(400).json({ok:false,error:'Paste real code from SportyBet app. Example: code you see after you build slip for SportyBet.'}); try{ await supaPost('booking_codes',{code,fixture_ids:slipId,games_count:0, games_text:games}); }catch(e){} return res.json({ok:true,code,slipId,note:'Saved. Customers go see this EXACT code to copy-paste. This is real because you built it inside SportyBet app.'}); }
@@ -382,6 +394,9 @@ module.exports = async (req,res)=>{
       try{ await supaPost('booking_codes',{code:autoCode,fixture_ids:slipType,games_count:games.length,games_text:JSON.stringify(games).slice(0,2000)}); }catch(e){}
       // Also try to return real SportyBet code if admin pasted one for this slipType
       return res.json({ok:true,automatic:true,code:autoCode,source:'ODDSGPT-AUTO',games:games,note:'Code generated automatically for this slip. Customer: Copy code + use games list below to build slip for SportyBet / 1xBet in 2 mins. For FREE slip, real SportyBet code shows automatically if admin pasted it.'}); }
+
+    if(endpoint==='force-free'){ res.setHeader('Cache-Control','no-store'); try{ const r=await fetchRealFreeGames(true); if(r && r.games && r.games.length) return res.json({ok:true,emergency:true,...r}); }catch(e){} return res.json({ok:false,error:'Could not generate. Check diag: API keys + Supabase.'}); }
+    if(endpoint==='fix-daily-slips'){ return res.json({ok:true,sql:"alter table public.daily_slips add column if not exists games jsonb; alter table public.daily_slips add column if not exists combined text; alter table public.daily_slips add column if not exists slip jsonb;"}); }
     if(endpoint==='admin-stats'){ const user=await getUser(req); if(!user||!isAdminUser(user)) return res.status(403).json({ok:false,error:'Admin only'}); const pays=await supaGet('payments?select=*&order=created_at.desc&limit=100'); const subs=await supaGet('subscriptions?select=*&order=created_at.desc&limit=100'); const slips=await supaGet('daily_slips?select=*&order=date.desc&limit=7'); const pools=await supaGet('pools?select=date&order=date.desc&limit=7'); return res.json({ok:true,totalPayments:(pays||[]).length,totalRevenue:(pays||[]).reduce((a,p)=>a+(p.amount||0),0),activeSubs:(subs||[]).filter(s=>s.status==='active').length,recentPayments:(pays||[]).slice(0,20),recentSubs:(subs||[]).slice(0,20),recentSlips:slips||[],pools:pools||[]}); }
     if(endpoint==='admin-grant'){ const user=await getUser(req); if(!user||!isAdminUser(user)) return res.status(403).json({ok:false,error:'Admin only'}); let body=req.body||{}; if(typeof body==='string'){try{body=JSON.parse(body)}catch(e){body={}}} const email=(body.email||'').toString(); const plan=(body.plan||'').toString().toUpperCase(); if(!email||!PLANS[plan]) return res.status(400).json({ok:false,error:'Email + valid plan required'}); const payId=genPayId(); const sub=await grantSubscription(email,'',plan,'MANUAL-'+payId,payId,PLANS[plan].price); return res.json({ok:true,manual:true,paymentId:payId,plan,expiresAt:sub.expiresAt}); }
     if(endpoint==='admin-payments'){ const user=await getUser(req); if(!user||!isAdminUser(user)) return res.status(403).json({ok:false,error:'Admin only'}); const q=req.query.q||''; let rows=await supaGet('payments?select=*&order=created_at.desc&limit=100'); if(q) rows=(rows||[]).filter(r=> (r.payment_id||'').includes(q)||(r.email||'').toLowerCase().includes(q.toLowerCase())||(r.reference||'').includes(q)); return res.json({ok:true,payments:rows||[]}); }
