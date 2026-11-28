@@ -1,12 +1,8 @@
 {
   "crons": [
     {
-      "path": "/api/index?endpoint=warmup",
+      "path": "/api/index?endpoint=cron-daily",
       "schedule": "0 9 * * *"
-    },
-    {
-      "path": "/api/index?endpoint=warmup",
-      "schedule": "5 9 * * *"
     }
   ]
 }
