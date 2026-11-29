@@ -34,14 +34,14 @@ The Vercel cron calls `/api/index?endpoint=collect-fixtures` at `0 10 * * *` (10
 - Basketball: API-Sports Basketball `GET /games?date=YYYY-MM-DD&timezone=Africa/Lagos`.
 - Both use the existing `API_FOOTBALL_KEY` / `API_BASKETBALL_KEY` and `x-apisports-key` header.
 - Fixtures are normalized and upserted into the additive `fixture_cache` table using provider fixture IDs. A failed provider request does not delete or overwrite previously cached dates.
-- Bookmaker odds are not collected by this route. The cache deliberately stores `odds: null` and empty markets until a verified odds feed is implemented.
+- Bookmaker markets are collected from the providers' odds endpoints when available: API-Football `/odds?date=...` (paginated) and API-Sports Basketball `/odds?league=...&season=...`. Each returned price is stored with its market, bookmaker, source and provider update time (or the collection timestamp when the provider omits one). Fixtures without returned prices remain with `odds: null` and empty markets; no odds are fabricated.
 
 Before testing the cron on a preview deployment:
 
 1. Apply `migrations/2026-11-29-fixture-cache.sql` to the preview Supabase database (or review and apply it as an additive migration to the intended database). It creates only `fixture_cache`; it does not alter customer, payment, or subscription records.
 2. Set a strong `CRON_SECRET` in Vercel Preview and Production environments. Vercel sends this as `Authorization: Bearer <CRON_SECRET>` for cron requests.
 3. Verify provider keys and database access using the preview deployment, then invoke the collector and inspect the returned per-date/per-sport counts.
-4. Do not rely on the schedule until a successful preview run confirms fixture rows are written and repeated runs upsert without duplicates.
+4. Do not rely on the schedule until a successful preview run confirms fixture rows and bookmaker market rows are written, provider quotas are sufficient, and repeated runs upsert without duplicates.
 
 The current daily collection schedule is 11:00 WAT. FREE/SAFE publication and daily quota reset remain a separate 11:10 WAT workflow and are not implemented by this cron.
 
