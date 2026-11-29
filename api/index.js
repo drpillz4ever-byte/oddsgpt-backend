@@ -1260,7 +1260,26 @@ Plan: ${planDef.label}
 
     const days=[watToday(),watDatePlus(1),watDatePlus(2)];
     let poolRows=[];
-    for(const day of days){const rows=await fetchPoolForDate(day);if(Array.isArray(rows))poolRows.push(...rows);if(poolRows.length>=60)break;}
+    for(const day of days){
+      const footballRows=await fetchPoolForDate(day);
+      if(Array.isArray(footballRows)) poolRows.push(...footballRows);
+      // Basketball fixtures are loaded from the scheduled API-Sports cache.
+      // Do not call the provider on each customer AI request.
+      const basketballRows=await supaGet(`fixture_cache?date=eq.${day}&sport=eq.basketball&select=fixture&order=collected_at.desc`);
+      if(Array.isArray(basketballRows)){
+        for(const row of basketballRows){
+          const f=row.fixture||{};
+          if(!f.provider_fixture_id||!f.home||!f.away) continue;
+          poolRows.push({
+            ...f,id:f.provider_fixture_id,sport:'basketball',
+            home:f.home,away:f.away,league:f.league||'',
+            time:f.kickoff||'',status:f.status||'NS',
+            odds:null,markets:[]
+          });
+        }
+      }
+      if(poolRows.length>=120) break;
+    }
     const requestedSport=String(b.sport||'FOOTBALL').toUpperCase();
     const basketballModes=['basketball-moneyline','basketball-spread','basketball-totals','basketball-team-totals','basketball-halves-quarters','basketball-player-props'];
     const isBasketballRow=x=>/basket|nba|wnba|euroleague|nbl|ncaa/i.test(String(x.sport||x.sport_name||x.league||x.competition||''));
