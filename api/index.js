@@ -269,27 +269,28 @@ function generateBangerSlip(candidates){
 // Subscription helpers
 async function getActiveSubscription(email){
   if(!email) return null;
-  const today = watToday();
-  // Fetch latest active
-  const subs = await supaGet(`subscriptions?email=eq.${email}&status=eq.active&order=created_at.desc&limit=1`);
+  const today=watToday();
+  const subs=await supaGet(`subscriptions?email=eq.${encodeURIComponent(email)}&status=eq.active&order=created_at.desc&limit=5`);
   if(!subs||!subs.length) return null;
-  const sub=subs[0];
-  if(sub.expires_at){
-    const exp=new Date(sub.expires_at).getTime();
-    if(exp<Date.now()){ // expired
-      await supaPatch(`subscriptions?id=eq.${sub.id}`,{status:'expired'});
-      return null;
+  for(const sub of subs){
+    const expiry=sub.expires_at?new Date(sub.expires_at).getTime():0;
+    if(expiry && (!Number.isFinite(expiry)||expiry<=Date.now())){
+      await supaPatch(`subscriptions?id=eq.${sub.id}`,{status:'expired',expired_at:new Date().toISOString()});
+      continue;
     }
+    if(sub.slips_left!==null && sub.slips_left!==undefined && Number(sub.slips_left)<=0){
+      await supaPatch(`subscriptions?id=eq.${sub.id}`,{status:'exhausted',exhausted_at:new Date().toISOString()});
+      continue;
+    }
+    if(sub.last_daily_reset!==today){
+      const planDef=PLANS[normalizePlanKey(sub.plan)]||PLANS.FREE;
+      await supaPatch(`subscriptions?id=eq.${sub.id}`,{last_daily_reset:today,daily_slips_left:planDef.perDay});
+      sub.last_daily_reset=today;
+      sub.daily_slips_left=planDef.perDay;
+    }
+    return sub;
   }
-  // Daily reset check
-  if(sub.last_daily_reset!==today){
-    const planKey=normalizePlanKey(sub.plan);
-    const planDef=PLANS[planKey]||PLANS.FREE;
-    await supaPatch(`subscriptions?id=eq.${sub.id}`,{last_daily_reset:today, daily_slips_left: planDef.perDay});
-    sub.last_daily_reset=today;
-    sub.daily_slips_left=planDef.perDay;
-  }
-  return sub;
+  return null;
 }
 async function getAIUsage(email){
   const today=watToday();
@@ -388,62 +389,85 @@ async function calculateUpgradeCredit(currentSub, newPlanKey){
 }
 
 async function activatePendingIfNeeded(email){
-  // Check if current subscription expired, and if there is pending scheduled that should activate now
+  if(!email) return null;
   try{
-    const now=new Date().toISOString();
-    const pendings=await supaGet(`pending_subscriptions?email=eq.${email}&status=eq.pending&order=scheduled_activation.asc&limit=5`);
+    const pendings=await supaGet(`pending_subscriptions?email=eq.${encodeURIComponent(email)}&status=eq.pending&order=scheduled_activation.asc&limit=5`);
     if(!pendings||!pendings.length) return null;
     for(const p of pendings){
-      if(!p.scheduled_activation) continue;
-      const sched=new Date(p.scheduled_activation).getTime();
-      if(sched<=Date.now()){
-        // Activate this pending
-        // Check if payment verified
-        if(p.status!=='pending') continue;
-        // Verify payment still valid
-        const pay=await supaGet(`payments?reference=eq.${p.reference}&select=*&limit=1`);
-        if(!pay||!pay.length||pay[0].status!=='verified') continue;
-        // Create new subscription
-        const planDef=PLANS[normalizePlanKey(p.selected_plan)]||PLANS.FREE;
-        const activation=new Date();
-        const expiry=new Date(activation.getTime()+planDef.days*24*3600*1000);
-        // If upgrade immediate, expire old active subscriptions first
-        if(isUpgradePayment){
-          try{
-            const oldSubs=await supaGet(`subscriptions?email=eq.${user.email}&status=eq.active&select=*&limit=5`);
-            if(oldSubs&&oldSubs.length){
-              for(const o of oldSubs){
-                if(o.reference!==reference){
-                  await supaPatch(`subscriptions?id=eq.${o.id}`,{status:'expired', expired_by_upgrade: reference});
-                }
-              }
-            }
-          }catch(e){}
-        }
-        const newSub=await supaPost(`subscriptions`,{
-          email: p.email,
-          user_id: p.user_id,
-          plan: planDef.label,
-          amount: p.amount_payable||planDef.price,
-          reference: p.reference,
-          payment_id: p.payment_id,
-          transaction_id: p.transaction_id||p.reference,
-          slips_left: planDef.total,
-          daily_slips_left: planDef.perDay,
-          total_slips: planDef.total,
-          per_day: planDef.perDay,
-          expires_at: expiry.toISOString(),
-          status:'active',
-          created_at: activation.toISOString(),
-          last_daily_reset: watToday()
-        });
-        // Mark pending as activated
-        await supaPatch(`pending_subscriptions?id=eq.${p.id}`,{status:'activated', activated_at: activation.toISOString()});
-        return newSub&&newSub[0]?newSub[0]:null;
+      const scheduledAt=p.scheduled_activation?new Date(p.scheduled_activation).getTime():0;
+      if(!scheduledAt || !Number.isFinite(scheduledAt) || scheduledAt>Date.now()) continue;
+      const payments=await supaGet(`payments?reference=eq.${encodeURIComponent(p.reference||'')}&select=*&limit=1`);
+      if(!payments||!payments.length||payments[0].status!=='verified') continue;
+      if(String(payments[0].email||'').toLowerCase()!==String(email).toLowerCase()) continue;
+      const existing=await supaGet(`subscriptions?reference=eq.${encodeURIComponent(p.reference||'')}&select=*&limit=1`);
+      if(existing&&existing.length){
+        await supaPatch(`pending_subscriptions?id=eq.${p.id}`,{status:'activated',activated_at:new Date().toISOString()});
+        return existing[0];
       }
+      const planDef=PLANS[normalizePlanKey(p.selected_plan)]||null;
+      if(!planDef) continue;
+      const activation=new Date(Math.max(Date.now(),scheduledAt));
+      const expiry=p.new_expiry && new Date(p.new_expiry).getTime()>activation.getTime()
+        ? new Date(p.new_expiry)
+        : new Date(activation.getTime()+planDef.days*24*60*60*1000);
+      // This pending plan is now due. Close any older active entitlement for this account.
+      const oldSubs=await supaGet(`subscriptions?email=eq.${encodeURIComponent(email)}&status=eq.active&select=*&limit=10`);
+      if(oldSubs){
+        for(const old of oldSubs){
+          if(old.reference!==p.reference) await supaPatch(`subscriptions?id=eq.${old.id}`,{status:'replaced',replaced_by_reference:p.reference});
+        }
+      }
+      const created=await supaPost('subscriptions',{
+        email:String(email).toLowerCase(),user_id:p.user_id||null,plan:planDef.label,amount:p.amount_payable||planDef.price,
+        reference:p.reference,payment_id:p.payment_id,transaction_id:p.transaction_id||p.reference,
+        slips_left:planDef.total,daily_slips_left:planDef.perDay,total_slips:planDef.total,slips_used:0,per_day:planDef.perDay,
+        expires_at:expiry.toISOString(),status:'active',created_at:activation.toISOString(),last_daily_reset:watToday()
+      });
+      if(!created||!created.length) continue;
+      await supaPatch(`pending_subscriptions?id=eq.${p.id}`,{status:'activated',activated_at:new Date().toISOString()});
+      return created[0];
     }
     return null;
-  }catch(e){ return null; }
+  }catch(e){
+    console.error('Pending subscription activation failed:',e.message);
+    return null;
+  }
+}
+async function restoreVerifiedPaymentSubscription(email,userId){
+  if(!email) return null;
+  try{
+    const current=await getActiveSubscription(email);
+    if(current) return current;
+    const pays=await supaGet(`payments?email=eq.${encodeURIComponent(email)}&status=eq.verified&order=created_at.desc&limit=10`);
+    if(!pays||!pays.length) return null;
+    for(const pay of pays){
+      if(!pay.reference) continue;
+      // Only recover a recent verified transaction; never resurrect an old expired purchase.
+      const paidAt=new Date(pay.verified_at||pay.created_at||0);
+      if(!Number.isFinite(paidAt.getTime()) || Date.now()-paidAt.getTime()>48*60*60*1000) continue;
+      const existing=await supaGet(`subscriptions?reference=eq.${encodeURIComponent(pay.reference)}&select=*&limit=1`);
+      if(existing&&existing.length){
+        if(existing[0].status==='active') return await getActiveSubscription(email);
+        continue;
+      }
+      const def=PLANS[normalizePlanKey(pay.plan)];
+      if(!def || def.price<=0) continue;
+      const now=paidAt;
+      const expiry=new Date(now.getTime()+def.days*24*60*60*1000);
+      if(expiry.getTime()<=Date.now()) continue;
+      const created=await supaPost('subscriptions',{
+        email:String(email).toLowerCase(),user_id:userId||null,plan:def.label,amount:Number(pay.amount)||def.price,
+        reference:pay.reference,payment_id:pay.payment_id||genPayId(),transaction_id:pay.transaction_id||pay.reference,
+        slips_left:def.total,daily_slips_left:def.perDay,total_slips:def.total,slips_used:0,per_day:def.perDay,
+        expires_at:expiry.toISOString(),status:'active',created_at:now.toISOString(),last_daily_reset:watToday()
+      });
+      if(created&&created.length) return created[0];
+    }
+    return null;
+  }catch(e){
+    console.error('Verified payment subscription recovery failed:',e.message);
+    return null;
+  }
 }
 
 
@@ -493,10 +517,13 @@ export default async function handler(req, res){
     const user=await getUser(req);
     if(!user) return res.status(401).json({ok:false, error:'Not logged in'});
     let sub=await getActiveSubscription(user.email);
-    // If no active sub, try activate pending scheduled
+    // Recover paid entitlements safely if Paystack verified but subscription creation was interrupted.
     if(!sub){
       const activated=await activatePendingIfNeeded(user.email);
       if(activated) sub=activated;
+    }
+    if(!sub){
+      sub=await restoreVerifiedPaymentSubscription(user.email,user.id);
     }
     if(!sub){
       // Check AI usage for FREE
@@ -512,8 +539,8 @@ export default async function handler(req, res){
       const existing=await supaGet(`user_slips?email=eq.${user.email}&date=eq.${today}&slip_type=eq.SAFE&select=*&limit=1`);
       if(existing&&existing.length){
         safeSlip=existing[0];
-      } else {
-        // Generate SAFE once
+      } else if(Number(sub.daily_slips_left||0)>0 && Number(sub.slips_left||0)>0){
+        // Generate SAFE once only when the server confirms both daily and total allowance remain.
         const pool=await fetchPoolForDate(today);
         const generated=generateSafeSlip(pool);
         if(generated){
@@ -523,9 +550,11 @@ export default async function handler(req, res){
             safeSlip=saveRes.data[0];
             // Deduct daily allowance once
             if(sub.daily_slips_left>0){
-              await supaPatch(`subscriptions?id=eq.${sub.id}`,{daily_slips_left: sub.daily_slips_left-1, slips_left: (sub.slips_left||1)-1});
-              sub.daily_slips_left-=1;
-              sub.slips_left-=1;
+              const nextDaily=Math.max(0,Number(sub.daily_slips_left||0)-1);
+              const nextTotal=Math.max(0,Number(sub.slips_left||0)-1);
+              await supaPatch(`subscriptions?id=eq.${sub.id}`,{daily_slips_left:nextDaily,slips_left:nextTotal,slips_used:Number(sub.slips_used||0)+1});
+              sub.daily_slips_left=nextDaily;
+              sub.slips_left=nextTotal;
             }
           } else {
             // If duplicate due to race, fetch again
@@ -774,9 +803,10 @@ Plan: ${planDef.label}
     const existingPay=await supaGet(`payments?reference=eq.${reference}&select=*&limit=1`);
     if(existingPay&&existingPay.length&&existingPay[0].status==='verified'){
       const pay=existingPay[0];
-      // Already verified - return subscription
-      const sub=await getActiveSubscription(pay.email);
-      return res.json({ok:true, alreadyVerified:true, plan:pay.plan, paymentId:pay.payment_id, reference:pay.reference, transactionId:pay.transaction_id, expiresAt: sub?.expires_at||null, slips_left: sub?.slips_left||null});
+      if(String(pay.email||'').toLowerCase()!==user.email.toLowerCase()&&!isAdminUser(user)) return res.status(403).json({ok:false,error:'Payment email does not match logged-in user'});
+      let sub=await getActiveSubscription(pay.email);
+      if(!sub) sub=await restoreVerifiedPaymentSubscription(pay.email,user.id);
+      return res.json({ok:true,alreadyVerified:true,plan:pay.plan,paymentId:pay.payment_id,reference:pay.reference,transactionId:pay.transaction_id,expiresAt:sub?.expires_at||null,slips_left:sub?.slips_left??null,subscriptionActive:!!sub});
     }
     if(!process.env.PAYSTACK_SECRET_KEY){
       return res.status(400).json({ok:false, error:'Paystack secret not configured'});
@@ -813,7 +843,7 @@ Plan: ${planDef.label}
       const txnId=data.metadata?.transaction_id||'';
       // Create / update payment record
       if(existingPay&&existingPay.length){
-        await supaPatch(`payments?reference=eq.${reference}`,{status:'verified', amount:paidAmount, paystack_response: JSON.stringify(data).slice(0,4000)});
+        await supaPatch(`payments?reference=eq.${reference}`,{status:'verified', amount:paidAmount, verified_at:new Date().toISOString(), paystack_response: JSON.stringify(data).slice(0,4000)});
       } else {
         await supaPost(`payments`,{email:user.email, user_id:user.id, plan:planDef.label, amount:paidAmount, reference, payment_id:data.metadata?.payment_id||genPayId(), paystack_transaction_id:txnId||reference, transaction_id:txnId||reference, status:'verified'});
       }
