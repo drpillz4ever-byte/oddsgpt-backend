@@ -18,7 +18,7 @@ For the Vercel project connected to this repository:
 1. Set **Root Directory** to the repository root (the directory containing this README and `package.json`). Do not set it to `BACKEND`.
 2. Use the **Other** framework preset unless the project has a deliberate, separately documented preset.
 3. Use Node.js 20 or newer.
-4. Deploy from the intended branch only after reviewing the commit and deployment logs.
+4. Deploy from the intended branch only after reviewing the commit and deployment logs. A previous production deployment was built from commit `97f5c75`; the `api/index.js` file at that exact commit had no exported handler, while the newer repository version has `export default async function handler(...)`. Confirm the deployed commit is current before diagnosing the current source as missing an export.
 
 The API handler is located at `/api/index.js`, so the function URL is:
 
@@ -32,7 +32,7 @@ The current Vercel cron entry calls:
 
 `/api/index?endpoint=collect-fixtures`
 
-at `0 10 * * *` (10:00 UTC / 11:00 AM Africa/Lagos). Confirm the endpoint is healthy and idempotent before relying on the schedule.
+at `0 10 * * *` (10:00 UTC / 11:00 AM Africa/Lagos). **The current handler does not yet implement a `collect-fixtures` route**, so this cron is not a working fixture-collection pipeline. Do not rely on it until the route is implemented, tested against the configured football and basketball providers, and verified to write to the intended Supabase tables idempotently.
 
 ## Environment variables
 
