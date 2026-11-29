@@ -1,14 +1,41 @@
 // OddsGPT Backend V171 - REAL games + REAL prediction - Deploy as api/index.js in oddsgpt-backend repo
 // Env in Vercel: SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY, PAYSTACK_SECRET_KEY, PAYSTACK_PUBLIC_KEY, API_FOOTBALL_KEY, API_BASKETBALL_KEY, ADMIN_EMAILS
+// V5 - PLAN IS PLAN - Backend is source of truth. Frontend must not override.
+// Customer asks anything via Ask AI, backend enforces: max odds, max selections, slips left, days, window 7 days.
 const PLANS = {
-  FREE:{price:0,days:365,max:3,perDay:1},
-  BANGER:{price:100,days:1,max:10,perDay:1},
-  QUICK:{price:200,days:1,max:10,perDay:2},
-  DAILY:{price:300,days:1,max:15,perDay:3},
-  TRY_AM:{price:500,days:3,max:20,perDay:3,total:9},
-  SHARP:{price:2000,days:7,max:30,perDay:5,total:35},
-  BABA:{price:5000,days:30,max:50,perDay:10,total:300},
+  FREE:{price:0,days:365,max:1,perDay:1,total:1,minOdds:1.5,maxOdds:2.0,aiPerDay:0},
+  BANGER:{price:100,days:1,max:10,perDay:1,total:1,minOdds:2.0,maxOdds:50.0,aiPerDay:1},
+  QUICK:{price:200,days:1,max:10,perDay:2,total:2,minOdds:1.5,maxOdds:5.0,aiPerDay:2},
+  DAILY:{price:300,days:1,max:15,perDay:3,total:3,minOdds:2.0,maxOdds:3.0,aiPerDay:3},
+  TRY_AM:{price:500,days:3,max:20,perDay:3,total:9,minOdds:2.0,maxOdds:10.0,aiPerDay:3},
+  SHARP:{price:2000,days:7,max:30,perDay:5,total:35,minOdds:2.0,maxOdds:20.0,aiPerDay:5},
+  BABA:{price:5000,days:30,max:50,perDay:10,total:300,minOdds:2.0,maxOdds:50.0,aiPerDay:10},
 };
+function parseRequestedOdds(text){
+  if(!text) return null;
+  var t = String(text).toLowerCase().replace(/,/g,'');
+  // "5 odds", "5 odd", "5.5 odds", "need 10 odds", "1000 odds"
+  var m = t.match(/(\d+(?:\.\d+)?)\s*odds?/);
+  if(m) return parseFloat(m[1]);
+  m = t.match(/odd\s*(?:of|=|:)?\s*(\d+(?:\.\d+)?)/);
+  if(m) return parseFloat(m[1]);
+  return null;
+}
+function enforcePlanRules(plan, requestedOdds, games){
+  var cfg = PLANS[plan] || PLANS['FREE'];
+  var out = {ok:true, cfg:cfg, capped:false, reason:''};
+  if(requestedOdds!=null && requestedOdds > cfg.maxOdds){
+    out.ok=false;
+    out.reason = 'Your '+plan+' plan max is '+cfg.maxOdds.toFixed(2)+' odds. You ask for '+requestedOdds+' odds. Try '+cfg.maxOdds.toFixed(2)+' or less. If you want higher, upgrade plan.';
+    return out;
+  }
+  if(games && games.length > cfg.max){
+    games = games.slice(0, cfg.max);
+    out.capped=true;
+    out.reason='Trimmed to '+cfg.max+' selections (your '+plan+' max).';
+  }
+  return out;
+}
 function cors(res){res.setHeader('Access-Control-Allow-Origin','*');res.setHeader('Access-Control-Allow-Methods','GET,POST,OPTIONS');res.setHeader('Access-Control-Allow-Headers','Content-Type,Authorization');}
 function watToday(){try{const now=new Date();const p=new Intl.DateTimeFormat('en-NG',{year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',hour12:false,timeZone:'Africa/Lagos'}).formatToParts(now);const y=p.find(x=>x.type==='year').value,mo=p.find(x=>x.type==='month').value,da=p.find(x=>x.type==='day').value,h=parseInt(p.find(x=>x.type==='hour').value,10);let d=new Date(y+'-'+mo+'-'+da+'T12:00:00');if(h<10)d.setDate(d.getDate()-1);return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');}catch(e){const n=new Date();return n.getFullYear()+'-'+String(n.getMonth()+1).padStart(2,'0')+'-'+String(n.getDate()).padStart(2,'0');}}
 function nextSlipChangeMs(){try{const now=new Date();const p=new Intl.DateTimeFormat('en-NG',{year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',hour12:false,timeZone:'Africa/Lagos'}).formatToParts(now);const y=p.find(x=>x.type==='year').value,mo=p.find(x=>x.type==='month').value,da=p.find(x=>x.type==='day').value,h=parseInt(p.find(x=>x.type==='hour').value,10);let target=new Date(y+'-'+mo+'-'+da+'T10:00:00+01:00');if(h>=10)target.setDate(target.getDate()+1);return target.getTime();}catch(e){return Date.now()+3600000;}}
@@ -302,7 +329,7 @@ module.exports = async (req,res)=>{
   try{
     if(endpoint==='status'){return res.json({ok:true,footballKey:!!process.env.API_FOOTBALL_KEY,basketballKey:!!process.env.API_BASKETBALL_KEY,aiKey:!!(process.env.GEMINI_API_KEY||process.env.GROQ_API_KEY),paystackKey:!!process.env.PAYSTACK_SECRET_KEY});}
     if(endpoint==='pool-status'){const t2=watToday();const c=await supaGet('daily_slips?date=eq.'+t2+'&select=*&limit=1');return res.json({ok:true,date:t2,hasSlip:!!(c&&c.length&&c[0].games),games:(c&&c[0].games)?(typeof c[0].games==='string'?JSON.parse(c[0].games).length:c[0].games.length):0,combined:c&&c[0].combined});}
-    if(endpoint==='ask-ai'){ const _u=await getUser(req); if(!_u) return res.status(401).json({ok:false,message:'Login first to use Ask AI - logout/login again if you just paid.'}); const _sub=await getActiveSubscription(_u.email); if(!_sub) return res.status(403).json({ok:false,message:'Ask AI na for paid users. BANGER gets 1 slip auto - your slip dey for Paid Slip Box. If you pay BANGER, logout/login again.'}); const body=req.body||{}; try{ const parsed=typeof body==='string'?JSON.parse(body):body; const r=await handleAskAI(parsed); if(r.ok && _sub && _sub.slips_left!=null){ try{ await supaPatch('subscriptions?id=eq.'+_sub.id,{slips_left:Math.max(0,_sub.slips_left-1)}); }catch(e){} } return res.json(r); }catch(e){ return res.json({ok:false,message:'Ask AI unavailable. Try again.'}); } }
+    if(endpoint==='ask-ai'){ const _u=await getUser(req); if(!_u) return res.status(401).json({ok:false,message:'Login first to use Ask AI.'}); const _sub=await getActiveSubscription(_u.email); if(!_sub) return res.status(403).json({ok:false,message:'Ask AI na for paid plans. FREE users see FREE slip on top. Pay any plan, plan list go off, Ask AI go come up.'}); const _plan=(_sub.plan||'FREE').toUpperCase(); const _cfg=PLANS[_plan]||PLANS['FREE']; if(_plan==='FREE') return res.status(403).json({ok:false,message:'FREE plan no get Ask AI. Your FREE slip dey on top.'}); if(_sub.slips_left!=null && _sub.slips_left<=0) return res.status(403).json({ok:false,message:'You don use finish your '+_plan+' slips. Slips left: 0. Buy again or wait for next cycle.',plan:_plan,slips_left:0}); const body=req.body||{}; try{ const parsed=typeof body==='string'?JSON.parse(body):body; const _text=(parsed.text||parsed.question||parsed.prompt||'').toString(); const _reqOdds=parseRequestedOdds(_text); if(_reqOdds!=null && _reqOdds>_cfg.maxOdds) return res.json({ok:false,message:'Your '+_plan+' plan max is '+_cfg.maxOdds.toFixed(2)+' odds. You ask for '+_reqOdds+' odds. Try '+_cfg.maxOdds.toFixed(2)+' or less.',plan:_plan,maxOdds:_cfg.maxOdds,requestedOdds:_reqOdds,slips_left:_sub.slips_left}); const r=await handleAskAI(parsed); if(r.ok && r.games){ if(r.games.length>_cfg.max){ r.games=r.games.slice(0,_cfg.max); r.note='Trimmed to '+_cfg.max+' selections (your '+_plan+' max).'; } } if(r.ok && _sub && _sub.slips_left!=null){ try{ await supaPatch('subscriptions?id=eq.'+_sub.id,{slips_left:Math.max(0,_sub.slips_left-1)}); r.slips_left=Math.max(0,_sub.slips_left-1); }catch(e){} } r.plan=_plan; r.planRules={maxSelections:_cfg.max,minOdds:_cfg.minOdds,maxOdds:_cfg.maxOdds,perDay:_cfg.perDay,total:_cfg.total,days:_cfg.days}; return res.json(r); }catch(e){ return res.json({ok:false,message:'Ask AI unavailable. Try again.'}); } }
     if(endpoint==='generate-now'){ const _au=await getUser(req); if(!_au||!isAdminUser(_au)) return res.status(403).json({ok:false,error:'Admin only. FREE game is selected by cron at 10:00 AM WAT.'}); res.setHeader('Cache-Control','no-store'); __memCache={date:'',games:null,combined:'-',at:0}; const r=await fetchRealFreeGames(true); const _vv = r && r.games ? v181ValidateFreeGame(r.games) : null; if(!_vv) return res.json({ok:false,error:'No qualifying 1.50-2.00 game found. Not published.'}); await v181SaveFreeSlip(r.date,_vv,'admin-generate'); return res.json({ok:true,generated:true,date:r.date,games:_vv.games,combined:_vv.combined}); }
     if(endpoint==='cron-daily'||endpoint==='warmup'){
       res.setHeader('Cache-Control','no-store');
