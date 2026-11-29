@@ -181,6 +181,50 @@ function isFixtureValid(fx){
   if(isYouthOrWomenLeague(fx.league||fx.competition||fx.league_name)) return false;
   return true;
 }
+
+// Normalize provider fixtures into a stable cache shape. Prices are intentionally absent
+// unless a provider supplies verified bookmaker markets through a separate odds endpoint.
+function normalizeFootballFixture(f){
+  return {
+    sport:'football', provider:'api-football',
+    provider_fixture_id:String(f.fixture?.id||''),
+    league_id:f.league?.id??null, league:f.league?.name||'',
+    country:f.league?.country||'', season:f.league?.season??null,
+    home_id:f.teams?.home?.id??null, home:f.teams?.home?.name||'',
+    away_id:f.teams?.away?.id??null, away:f.teams?.away?.name||'',
+    kickoff:f.fixture?.date||null, timezone:f.fixture?.timezone||null,
+    status:f.fixture?.status?.short||'NS',
+    venue:f.fixture?.venue?.name||null, referee:f.fixture?.referee||null,
+    odds:null, markets:[]
+  };
+}
+function normalizeBasketballFixture(g){
+  return {
+    sport:'basketball', provider:'api-sports-basketball',
+    provider_fixture_id:String(g.id||''),
+    league_id:g.league?.id??null, league:g.league?.name||'',
+    country:g.country?.name||g.league?.country?.name||'',
+    season:g.league?.season??null,
+    home_id:g.teams?.home?.id??null, home:g.teams?.home?.name||'',
+    away_id:g.teams?.away?.id??null, away:g.teams?.away?.name||'',
+    kickoff:g.date||null, timezone:g.timezone||'Africa/Lagos',
+    status:g.status?.short||g.status?.long||'NS',
+    venue:g.arena?.name||g.venue?.name||null,
+    odds:null, markets:[]
+  };
+}
+async function fetchProviderFixtures(url, key, header){
+  const r=await fetch(url,{method:'GET',headers:{[header]:key}});
+  const raw=await r.text();
+  let data; try{data=raw?JSON.parse(raw):{};}catch(e){throw new Error('Provider returned invalid JSON');}
+  if(!r.ok) throw new Error('Provider HTTP '+r.status);
+  if(data.errors && (Array.isArray(data.errors)?data.errors.length:Object.keys(data.errors).length)){
+    throw new Error('Provider API returned an error');
+  }
+  if(!Array.isArray(data.response)) throw new Error('Provider response did not contain a fixture list');
+  return data.response;
+}
+
 async function fetchPoolForDate(dateStr){
   // Try Supabase pools first
   const pools = await supaGet(`pools?date=eq.${dateStr}&select=*&limit=1`);
@@ -510,6 +554,51 @@ export default async function handler(req, res){
     return res.json({ok:true, footballKey:!!process.env.API_FOOTBALL_KEY, basketballKey:!!process.env.API_BASKETBALL_KEY, geminiKey:!!process.env.GEMINI_API_KEY, groqKey:!!process.env.GROQ_API_KEY, paystackKey:!!process.env.PAYSTACK_SECRET_KEY});
   }
   if(endpoint==='warmup'){ return res.json({ok:true, date:watToday()}); }
+
+  if(endpoint==='collect-fixtures'){
+    const cronSecret=process.env.CRON_SECRET;
+    if(!cronSecret) return res.status(503).json({ok:false,error:'CRON_SECRET is not configured'});
+    const authHeader=(req.headers&&req.headers.authorization)||'';
+    if(authHeader!=='Bearer '+cronSecret) return res.status(401).json({ok:false,error:'Unauthorized'});
+    if(!process.env.SUPABASE_URL||!process.env.SUPABASE_SERVICE_ROLE_KEY) return res.status(503).json({ok:false,error:'Supabase is not configured'});
+    if(!process.env.API_FOOTBALL_KEY&&!process.env.API_BASKETBALL_KEY) return res.status(503).json({ok:false,error:'No sports provider keys are configured'});
+    const dates=Array.from({length:8},(_,i)=>watDatePlus(i));
+    const results=[];
+    for(const date of dates){
+      for(const sport of ['football','basketball']){
+        const key=sport==='football'?process.env.API_FOOTBALL_KEY:process.env.API_BASKETBALL_KEY;
+        if(!key){results.push({date,sport,ok:false,skipped:true,reason:'Provider key not configured'});continue;}
+        try{
+          const fixtures=sport==='football'
+            ? await fetchProviderFixtures('https://v3.football.api-sports.io/fixtures?date='+encodeURIComponent(date),key,'x-apisports-key')
+            : await fetchProviderFixtures('https://v1.basketball.api-sports.io/games?date='+encodeURIComponent(date)+'&timezone=Africa%2FLagos',key,'x-apisports-key');
+          const normalized=fixtures.map(sport==='football'?normalizeFootballFixture:normalizeBasketballFixture)
+            .filter(x=>x.provider_fixture_id&&x.home&&x.away);
+          const rows=normalized.map(f=>({date,sport,provider:f.provider,provider_fixture_id:f.provider_fixture_id,fixture:f,collected_at:new Date().toISOString()}));
+          let saved=0;
+          if(rows.length){
+            const write=await supaFetch('fixture_cache?on_conflict=date,sport,provider,provider_fixture_id',{
+              method:'POST',body:rows,
+              headers:{Prefer:'resolution=merge-duplicates,return=representation'}
+            });
+            if(!write.ok) throw new Error('Fixture cache write failed: '+write.error);
+            saved=Array.isArray(write.data)?write.data.length:rows.length;
+          }
+          results.push({date,sport,ok:true,fetched:fixtures.length,normalized:rows.length,saved});
+        }catch(e){
+          console.error('Fixture collection failed',date,sport,e.message);
+          results.push({date,sport,ok:false,error:e.message});
+        }
+      }
+    }
+    const failures=results.filter(x=>!x.ok&&!x.skipped).length;
+    const successes=results.filter(x=>x.ok).length;
+    return res.status(failures===results.length?502:200).json({
+      ok:failures===0,dates,summary:{successful:successes,failed:failures,skipped:results.filter(x=>x.skipped).length},
+      results,oddsNote:'Fixture collection does not create bookmaker odds. Odds remain null until verified provider markets are collected.'
+    });
+  }
+
 
   // FREE SLIP - login required, shared, 1.50-2.00, one per daily cycle, published 11:10 AM WAT
   if(endpoint==='free-slip'){
