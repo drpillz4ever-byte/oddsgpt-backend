@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 const source=readFileSync(new URL('../api/index.js',import.meta.url),'utf8');
-const match=source.match(/function isVerifiedOddsSelection\\(g\\)\\s*\\{[\\s\\S]*?\\n\\}/);
+const match=source.match(/function isVerifiedOddsSelection\(g\)\s*\{[\s\S]*?\n\}/);
 assert.ok(match,'isVerifiedOddsSelection must remain defined in api/index.js');
 const isVerifiedOddsSelection=new Function(`${match[0]}; return isVerifiedOddsSelection;`)();
 
