@@ -271,6 +271,17 @@ async function fetchPoolForDate(dateStr){
     return fixtures.filter(isFixtureValid);
   }catch(e){ return []; }
 }
+function isVerifiedOddsSelection(g){
+  if(!g||!g.id) return false;
+  const odd=Number(g.odd??g.odds);
+  if(!Number.isFinite(odd)||odd<=1) return false;
+  if(!String(g.market||g.selection||'').trim()) return false;
+  if(!String(g.bookmaker||'').trim()) return false;
+  if(!String(g.odds_source||g.odds_provider||'').trim()) return false;
+  const updated=g.odds_updated_at||g.odds_timestamp;
+  if(!updated||!Number.isFinite(Date.parse(updated))) return false;
+  return true;
+}
 function calculateCombinedOdds(games){
   let total=1;
   for(const g of games){
@@ -293,7 +304,7 @@ function generateSafeSlip(candidates){
     const market=String(g.market||g.selection||'').trim();
     const bookmaker=String(g.bookmaker||'').trim();
     // Do not manufacture a market label or bookmaker for an unverified price.
-    if(!Number.isFinite(odd)||odd<=1||!market||!bookmaker||!g.id) continue;
+    if(!isVerifiedOddsSelection(g)||!Number.isFinite(odd)||odd<=1||!market||!bookmaker) continue;
     if(odd<1.2 || odd>2.0) continue;
     const newCombined = combined*odd;
     if(newCombined>3.00) continue;
@@ -305,7 +316,7 @@ function generateSafeSlip(candidates){
   combined = calculateCombinedOdds(selected);
   if(combined<2.00 || combined>3.00){
     // If not in range, try adjust to 1 selection with odd 2-3 if available
-    const single = valid.find(g=>{ const o=Number(g.odd??g.odds); return Number.isFinite(o)&&o>=2.0&&o<=3.0&&String(g.market||g.selection||'').trim()&&String(g.bookmaker||'').trim()&&g.id; });
+    const single = valid.find(g=>{ const o=Number(g.odd??g.odds); return Number.isFinite(o)&&o>=2.0&&o<=3.0&&isVerifiedOddsSelection(g); });
     if(single){
       selected=[{...single, odd:Number(single.odd??single.odds), market:single.market||single.selection, bookmaker:single.bookmaker}];
       combined=Number(single.odd??single.odds);
@@ -326,7 +337,7 @@ function generateAdditionalSlip(candidates, maxLegs, targetRange){
     const odd=Number(g.odd??g.odds);
     const market=String(g.market||g.selection||'').trim();
     const bookmaker=String(g.bookmaker||'').trim();
-    if(!Number.isFinite(odd)||odd<=1||!market||!bookmaker||!g.id) continue;
+    if(!isVerifiedOddsSelection(g)||!Number.isFinite(odd)||odd<=1||!market||!bookmaker) continue;
     if(odd<1.05) continue;
     const newCombined=combined*odd;
     if(newCombined>maxOdds) continue;
@@ -1664,7 +1675,8 @@ Plan: ${planDef.label}
       const games=body.games||body.slip||[];
       if(!Array.isArray(games)||games.length<1||games.length>3) return res.status(400).json({ok:false,error:'FREE slip must contain 1–3 selections'});
       // Require a real decimal price for every leg; never treat missing odds as 1.00.
-      const legOdds=games.map(g=>Number(g && (g.odd ?? g.odds)));
+      if(games.some(g=>!isVerifiedOddsSelection(g))) return res.status(400).json({ok:false,error:'Every FREE selection must include a valid fixture ID, decimal odds, market, bookmaker, odds source and odds timestamp'});
+      const legOdds=games.map(g=>Number(g.odd ?? g.odds));
       if(legOdds.some(o=>!Number.isFinite(o)||o<=1)) return res.status(400).json({ok:false,error:'Every FREE selection must have verified decimal odds greater than 1.00'});
       const calculated=legOdds.reduce((acc,o)=>acc*o,1);
       const combined=Math.round(calculated*100)/100;
