@@ -117,7 +117,9 @@ async function supaFetch(path, opts={}){
         Authorization: 'Bearer '+process.env.SUPABASE_SERVICE_ROLE_KEY,
         'Content-Type':'application/json',
         ...(opts.headers||{}),
-        ...(opts.method && opts.method!=='GET' ? {Prefer:'return=representation'} : {}),
+        ...(opts.method && opts.method!=='GET' ? {
+          Prefer:[opts.headers&&opts.headers.Prefer,'return=representation'].filter(Boolean).join(',')
+        } : {}),
       },
       body: opts.body ? JSON.stringify(opts.body) : undefined,
     });
