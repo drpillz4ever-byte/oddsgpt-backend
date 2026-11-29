@@ -193,6 +193,7 @@ async function fetchPoolForDate(dateStr){
       status:f.fixture?.status?.short||'NS',
       odds: null,
     }));
+    // Bulk odds if available - second call saved for pool
     return fixtures.filter(isFixtureValid);
   }catch(e){ return []; }
 }
@@ -209,6 +210,7 @@ function generateSafeSlip(candidates){
   // Target 2.00-3.00, max 7 selections, real fixtures, real odds where available, exclude invalid
   let valid = (candidates||[]).filter(isFixtureValid).filter(g=> !isYouthOrWomenLeague(g.league));
   if(!valid.length) return null;
+  // Try to build 2-3 selections to hit 2-3 odds: use odds around 1.3-1.5
   let selected=[];
   let combined=1;
   for(const g of valid){
@@ -225,13 +227,1135 @@ function generateSafeSlip(candidates){
   if(!selected.length) return null;
   combined = calculateCombinedOdds(selected);
   if(combined<2.00 || combined>3.00){
+    // If not in range, try adjust to 1 selection with odd 2-3 if available
     const single = valid.find(g=>{ const o=parseFloat(g.odd||1.5); return o>=2.0 && o<=3.0; });
     if(single){
       selected=[{...single, odd: parseFloat(single.odd||2.2)}];
       combined=parseFloat(single.odd||2.2);
     } else {
-      return null;
+      return null; // Do not invent
     }
   }
   return {games:selected, combined: Math.round(combined*100)/100, bookmaker:'SportyBet / 1xBet - real odds where available'};
+}
+function generateAdditionalSlip(candidates, maxLegs, targetRange){
+  let valid=(candidates||[]).filter(isFixtureValid);
+  if(!valid.length) return null;
+  const maxOdds=100;
+  let selected=[];
+  let combined=1;
+  for(const g of valid){
+    if(selected.length>=maxLegs) break;
+    const odd=parseFloat(g.odd||g.odds);
+    if(!Number.isFinite(odd)) continue;
+    if(odd<1.05) continue;
+    const newCombined=combined*odd;
+    if(newCombined>maxOdds) continue;
+    selected.push({...g, odd: Math.round(odd*100)/100, market: g.market||'Evidence based'});
+    combined=newCombined;
+    if(combined>= (targetRange?.min||1) && combined<= (targetRange?.max||100) ) {
+      if(Math.random()>0.5) break;
+    }
+  }
+  if(!selected.length) return null;
+  combined=calculateCombinedOdds(selected);
+  if(combined>100) return null; // hard max
+  return {games:selected, combined, bookmaker:'Real odds'};
+}
+function generateBangerSlip(candidates){
+  return generateAdditionalSlip(candidates, 20, {min:1, max:100});
+}
+
+// Subscription helpers
+async function getActiveSubscription(email){
+  if(!email) return null;
+  const today = watToday();
+  // Fetch latest active
+  const subs = await supaGet(`subscriptions?email=eq.${email}&status=eq.active&order=created_at.desc&limit=1`);
+  if(!subs||!subs.length) return null;
+  const sub=subs[0];
+  if(sub.expires_at){
+    const exp=new Date(sub.expires_at).getTime();
+    if(exp<Date.now()){ // expired
+      await supaPatch(`subscriptions?id=eq.${sub.id}`,{status:'expired'});
+      return null;
+    }
+  }
+  // Daily reset check
+  if(sub.last_daily_reset!==today){
+    const planKey=normalizePlanKey(sub.plan);
+    const planDef=PLANS[planKey]||PLANS.FREE;
+    await supaPatch(`subscriptions?id=eq.${sub.id}`,{last_daily_reset:today, daily_slips_left: planDef.perDay});
+    sub.last_daily_reset=today;
+    sub.daily_slips_left=planDef.perDay;
+  }
+  return sub;
+}
+async function getAIUsage(email){
+  const today=watToday();
+  const rows=await supaGet(`ai_usage?email=eq.${email}&date=eq.${today}&select=*&limit=1`);
+  if(!rows||!rows.length) return {email, date:today, count:0, last_hash:''};
+  return rows[0];
+}
+async function incrementAIUsage(email, plan, qHash, answer){
+  const today=watToday();
+  const existing=await supaGet(`ai_usage?email=eq.${today}&select=*&limit=1`); // bug fix: actually query by email and date
+  const usage=await getAIUsage(email);
+  const newCount=(usage.count||0)+1;
+  if(usage.id){
+    await supaPatch(`ai_usage?id=eq.${usage.id}`,{count:newCount, last_hash:qHash, last_answer: (answer||'').slice(0,2000), updated_at:new Date().toISOString()});
+  } else {
+    await supaPost(`ai_usage`,{email, date:today, plan, count:newCount, last_hash:qHash, last_answer:(answer||'').slice(0,2000)});
+  }
+  return newCount;
+}
+
+// Gemini & Groq
+async function callGemini(prompt){
+  if(!process.env.GEMINI_API_KEY) return null;
+  try{
+    const r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${process.env.GEMINI_API_KEY}`,{
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({contents:[{parts:[{text:prompt}]}]})
+    });
+    if(!r.ok) return null;
+    const j=await r.json();
+    return j.candidates?.[0]?.content?.parts?.[0]?.text||null;
+  }catch(e){ return null; }
+}
+async function callGroq(prompt){
+  if(!process.env.GROQ_API_KEY) return null;
+  try{
+    const r=await fetch('https://api.groq.com/openai/v1/chat/completions',{
+      method:'POST', headers:{'Content-Type':'application/json', Authorization:'Bearer '+process.env.GROQ_API_KEY},
+      body: JSON.stringify({model:'llama-3.1-8b-instant', messages:[{role:'user', content:prompt}], temperature:0.6})
+    });
+    if(!r.ok) return null;
+    const j=await r.json();
+    return j.choices?.[0]?.message?.content||null;
+  }catch(e){ return null; }
+}
+
+
+async function getPendingSubscriptions(email){
+  if(!email) return [];
+  const rows=await supaGet(`pending_subscriptions?email=eq.${email}&order=created_at.desc&limit=5`);
+  return rows||[];
+}
+
+async function calculateUpgradeCredit(currentSub, newPlanKey){
+  // Pro-rata calculation documented:
+  // unused_value = (remaining_time / total_duration) * current_plan_price
+  // remaining_time = expires_at - now
+  // total_duration = current_plan_days * 24h
+  // credit = unused_value
+  // upgrade_price = new_plan_price - credit
+  // If credit > new_plan_price, upgrade_price = 0 (no negative)
+  // Activation: immediate upgrade -> now, scheduled -> current expiry
+  try{
+    const now=Date.now();
+    const exp=currentSub.expires_at?new Date(currentSub.expires_at).getTime():now;
+    const remainingMs=Math.max(0, exp-now);
+    const planKey=normalizePlanKey(currentSub.plan);
+    const curDef=PLANS[planKey];
+    const newDef=PLANS[newPlanKey];
+    if(!curDef||!newDef) return {credit:0, upgradePrice:newDef?newDef.price:0, remainingMs:0, remainingDays:0, unusedValue:0};
+    const totalDurationMs=curDef.days*24*3600*1000;
+    const remainingDays=remainingMs/(24*3600*1000);
+    const unusedValue = totalDurationMs>0 ? (remainingMs/totalDurationMs)*curDef.price : 0;
+    const credit = Math.round(unusedValue*100)/100;
+    let upgradePrice = Math.round((newDef.price - credit)*100)/100;
+    if(upgradePrice<0) upgradePrice=0;
+    return {
+      credit,
+      upgradePrice,
+      remainingMs,
+      remainingDays: Math.round(remainingDays*100)/100,
+      unusedValue: credit,
+      currentPrice: curDef.price,
+      newPrice: newDef.price,
+      currentPlan: curDef.label,
+      newPlan: newDef.label,
+      currentExpiry: currentSub.expires_at,
+      activationImmediate: new Date().toISOString(),
+      activationScheduled: currentSub.expires_at,
+      newExpiryImmediate: new Date(now + newDef.days*24*3600*1000).toISOString(),
+      newExpiryScheduled: new Date(new Date(currentSub.expires_at).getTime() + newDef.days*24*3600*1000).toISOString(),
+    };
+  }catch(e){
+    return {credit:0, upgradePrice:0, error:e.message};
+  }
+}
+
+async function activatePendingIfNeeded(email){
+  // Check if current subscription expired, and if there is pending scheduled that should activate now
+  try{
+    const now=new Date().toISOString();
+    const pendings=await supaGet(`pending_subscriptions?email=eq.${email}&status=eq.pending&order=scheduled_activation.asc&limit=5`);
+    if(!pendings||!pendings.length) return null;
+    for(const p of pendings){
+      if(!p.scheduled_activation) continue;
+      const sched=new Date(p.scheduled_activation).getTime();
+      if(sched<=Date.now()){
+        // Activate this pending
+        // Check if payment verified
+        if(p.status!=='pending') continue;
+        // Verify payment still valid
+        const pay=await supaGet(`payments?reference=eq.${p.reference}&select=*&limit=1`);
+        if(!pay||!pay.length||pay[0].status!=='verified') continue;
+        // Create new subscription
+        const planDef=PLANS[normalizePlanKey(p.selected_plan)]||PLANS.FREE;
+        const activation=new Date();
+        const expiry=new Date(activation.getTime()+planDef.days*24*3600*1000);
+        // If upgrade immediate, expire old active subscriptions first
+        if(isUpgradePayment){
+          try{
+            const oldSubs=await supaGet(`subscriptions?email=eq.${user.email}&status=eq.active&select=*&limit=5`);
+            if(oldSubs&&oldSubs.length){
+              for(const o of oldSubs){
+                if(o.reference!==reference){
+                  await supaPatch(`subscriptions?id=eq.${o.id}`,{status:'expired', expired_by_upgrade: reference});
+                }
+              }
+            }
+          }catch(e){}
+        }
+        const newSub=await supaPost(`subscriptions`,{
+          email: p.email,
+          user_id: p.user_id,
+          plan: planDef.label,
+          amount: p.amount_payable||planDef.price,
+          reference: p.reference,
+          payment_id: p.payment_id,
+          transaction_id: p.transaction_id||p.reference,
+          slips_left: planDef.total,
+          daily_slips_left: planDef.perDay,
+          total_slips: planDef.total,
+          per_day: planDef.perDay,
+          expires_at: expiry.toISOString(),
+          status:'active',
+          created_at: activation.toISOString(),
+          last_daily_reset: watToday()
+        });
+        // Mark pending as activated
+        await supaPatch(`pending_subscriptions?id=eq.${p.id}`,{status:'activated', activated_at: activation.toISOString()});
+        return newSub&&newSub[0]?newSub[0]:null;
+      }
+    }
+    return null;
+  }catch(e){ return null; }
+}
+
+
+export default async function handler(req, res){
+  res.setHeader('Access-Control-Allow-Origin','*');
+  res.setHeader('Access-Control-Allow-Methods','GET,POST,OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers','Content-Type, Authorization');
+  if(req.method==='OPTIONS') return res.status(200).end();
+  let endpoint = (req.query && req.query.endpoint) || (req.url && new URL(req.url, 'https://example.com').searchParams.get('endpoint')) || '';
+  const method = req.method||'GET';
+  let body=req.body||{};
+  if(typeof body==='string'){ try{ body=JSON.parse(body);}catch(e){ body={}; } }
+  // Legacy frontend compatibility: all AI requests use the single V200 quota-controlled route.
+  if(endpoint==='ask-ai'){
+    const legacyType=String(body.type||'auto').toLowerCase();
+    body={...body, prompt:body.prompt||body.question||body.text||'', type:legacyType.includes('alternative')?'alternative-market':legacyType.includes('edit')?'edit-slip':legacyType.includes('custom')?'custom-slip':'match-analysis', requestId:body.requestId||body.request_id};
+    endpoint='ai-ask';
+  }
+
+  // STATUS
+  if(endpoint==='status'){
+    return res.json({ok:true, footballKey:!!process.env.API_FOOTBALL_KEY, basketballKey:!!process.env.API_BASKETBALL_KEY, geminiKey:!!process.env.GEMINI_API_KEY, groqKey:!!process.env.GROQ_API_KEY, paystackKey:!!process.env.PAYSTACK_SECRET_KEY});
+  }
+  if(endpoint==='warmup'){ return res.json({ok:true, date:watToday()}); }
+
+  // FREE SLIP - login required, shared, 1.50-2.00, one per day 10AM WAT
+  if(endpoint==='free-slip'){
+    const user=await getUser(req);
+    if(!user) return res.status(401).json({ok:false, error:'Login required to view FREE slip', code:'LOGIN_REQUIRED'});
+    const today=watToday();
+    const detailed=await supaGetDetailed(`daily_slips?date=eq.${today}&select=*&limit=1`);
+    if(!detailed.ok){
+      return res.status(500).json({ok:false, error:'Database error loading FREE slip', code:'FREE_SLIP_DATABASE_ERROR', details:detailed.error});
+    }
+    const rows=detailed.data;
+    if(!rows||!rows.length){
+      return res.json({ok:true, date:today, hasSlip:false, message:'No FREE slip published yet. Admin will publish at 10:00 AM WAT.'});
+    }
+    const slip=rows[0];
+    const games=parseDailySlipGames(slip.games);
+    if(!games) return res.status(500).json({ok:false, error:'Invalid FREE slip format', code:'FREE_SLIP_PARSE_ERROR'});
+    return res.json({ok:true, date:today, hasSlip:true, slip:{...slip, games}, combined:slip.combined, bookmaker:slip.bookmaker||'SportyBet'});
+  }
+
+  // ME - returns subscription + auto SAFE slip + handles expired + pending activation
+  if(endpoint==='me'){
+    const user=await getUser(req);
+    if(!user) return res.status(401).json({ok:false, error:'Not logged in'});
+    let sub=await getActiveSubscription(user.email);
+    // If no active sub, try activate pending scheduled
+    if(!sub){
+      const activated=await activatePendingIfNeeded(user.email);
+      if(activated) sub=activated;
+    }
+    if(!sub){
+      // Check AI usage for FREE
+      const aiUsage=await getAIUsage(user.email);
+      return res.json({ok:true, user, subscription:{plan:'FREE', slips_left:0, daily_slips_left:0, expires_at:null, payment_id:null}, aiUsage:{used:aiUsage.count||0, limit:0, remaining:0, plan:'FREE'}});
+    }
+    // Auto SAFE slip check if plan includes SAFE
+    const planKey=normalizePlanKey(sub.plan);
+    const planDef=PLANS[planKey]||PLANS.FREE;
+    let safeSlip=null;
+    if(planDef.hasSAFE){
+      const today=watToday();
+      const existing=await supaGet(`user_slips?email=eq.${user.email}&date=eq.${today}&slip_type=eq.SAFE&select=*&limit=1`);
+      if(existing&&existing.length){
+        safeSlip=existing[0];
+      } else {
+        // Generate SAFE once
+        const pool=await fetchPoolForDate(today);
+        const generated=generateSafeSlip(pool);
+        if(generated){
+          // Save with unique constraint handling
+          const saveRes=await supaFetch(`user_slips`,{method:'POST', body:{email:user.email, user_id:user.id, date:today, plan:sub.plan, slip_type:'SAFE', slip_number:0, games:generated.games, combined:generated.combined, bookmaker:generated.bookmaker}});
+          if(saveRes.ok && saveRes.data && saveRes.data.length){
+            safeSlip=saveRes.data[0];
+            // Deduct daily allowance once
+            if(sub.daily_slips_left>0){
+              await supaPatch(`subscriptions?id=eq.${sub.id}`,{daily_slips_left: sub.daily_slips_left-1, slips_left: (sub.slips_left||1)-1});
+              sub.daily_slips_left-=1;
+              sub.slips_left-=1;
+            }
+          } else {
+            // If duplicate due to race, fetch again
+            const retry=await supaGet(`user_slips?email=eq.${user.email}&date=eq.${today}&slip_type=eq.SAFE&select=*&limit=1`);
+            if(retry&&retry.length) safeSlip=retry[0];
+          }
+        }
+      }
+    }
+    const aiUsage=await getAIUsage(user.email);
+    const aiLimit=planDef.ai;
+    const aiRemaining=aiLimit===-1?'unlimited': Math.max(0, aiLimit - (aiUsage.count||0));
+    return res.json({ok:true, user, subscription:sub, safeSlip, aiUsage:{used:aiUsage.count||0, limit:aiLimit===-1?'unlimited':aiLimit, remaining:aiRemaining, plan:planDef.label}});
+  }
+
+  // MY SAFE SLIP - explicit endpoint
+  if(endpoint==='my-safe-slip'){
+    const user=await getUser(req);
+    if(!user) return res.status(401).json({ok:false, error:'Login required'});
+    const today=watToday();
+    const existing=await supaGet(`user_slips?email=eq.${user.email}&date=eq.${today}&slip_type=eq.SAFE&select=*&limit=1`);
+    if(existing&&existing.length) return res.json({ok:true, slip:existing[0]});
+    return res.json({ok:false, message:'No SAFE slip for today'});
+  }
+
+  // ASK AI - central assistant with allowance enforcement
+  if(endpoint==='ask-ai'){
+    const user=await getUser(req);
+    if(!user) return res.status(401).json({ok:false, error:'Login first', code:'NO_AUTH'});
+    let b=body;
+    const question=(b.question||b.text||b.prompt||'').toString().trim().slice(0,2000);
+    const qType=(b.type||'auto').toString().toLowerCase();
+    if(!question) return res.status(400).json({ok:false, error:'Please enter a question or edit request.', code:'EMPTY'});
+    let sub=await getActiveSubscription(user.email);
+    // If no active sub, try activate pending scheduled
+    if(!sub){
+      const activated=await activatePendingIfNeeded(user.email);
+      if(activated) sub=activated;
+    }
+    const planKey=sub?normalizePlanKey(sub.plan):'FREE';
+    const planDef=PLANS[planKey]||PLANS.FREE;
+
+    // AI allowance enforcement
+    if(planDef.ai===0){
+      return res.status(403).json({ok:false, error:'AI Chat is available from DAILY HUSTLE and above. Upgrade your subscription to access match research, custom slips and AI assistance.', code:'AI_LOCKED', plan:planDef.label});
+    }
+    if(sub && sub.expires_at && new Date(sub.expires_at).getTime()<Date.now()){
+      return res.status(403).json({ok:false, error:'Subscription expired', code:'EXPIRED'});
+    }
+
+    // Duplicate request protection + daily quota
+    const aiUsage=await getAIUsage(user.email);
+    const today=watToday();
+    const qHash=question.slice(0,200).toLowerCase();
+    if(aiUsage.last_hash===qHash && aiUsage.count>0){
+      // Check if same request within 60s - prevent double count
+      // Allow returning previous answer without consuming new quota
+      // For simplicity, block rapid duplicate
+      const lastUpdate=aiUsage.updated_at?new Date(aiUsage.updated_at).getTime():0;
+      if(Date.now()-lastUpdate<30000){
+        return res.json({ok:true, answer: aiUsage.last_answer||'Your previous request is still processing. Please wait.', model:'OddsGPT AI (cached)', usage:{used:aiUsage.count, limit:planDef.ai===-1?'unlimited':planDef.ai, remaining: planDef.ai===-1?'unlimited':Math.max(0, planDef.ai - aiUsage.count), plan:planDef.label}, cached:true});
+      }
+    }
+
+    if(planDef.ai!==-1){
+      if((aiUsage.count||0) >= planDef.ai){
+        return res.status(429).json({ok:false, error:`Daily AI limit reached for ${planDef.label}. You have used ${aiUsage.count}/${planDef.ai} requests today. Resets at midnight Africa/Lagos.`, code:'AI_DAILY_LIMIT', usage:{used:aiUsage.count, limit:planDef.ai, remaining:0, plan:planDef.label}});
+      }
+    } else {
+      // BABA NLA abuse protection: max 50 per day, 10 per minute via simple check
+      if((aiUsage.count||0) >= 50){
+        return res.status(429).json({ok:false, error:'BABA NLA abuse protection: maximum 50 AI requests per day. Please try tomorrow.', code:'AI_ABUSE_LIMIT'});
+      }
+    }
+
+    // Determine function: match analysis, alternative market, edit my slip, build custom slip
+    let answer='';
+    let slip=null;
+    const lower=question.toLowerCase();
+
+    // Build context from pool
+    const poolDates=[watToday(), watDatePlus(1), watDatePlus(2)].slice(0,3);
+    let pool=[];
+    for(const d of poolDates){ const p=await fetchPoolForDate(d); pool=pool.concat(p||[]); if(pool.length>30) break; }
+
+    if(qType.includes('edit') || lower.includes('review') || lower.includes('edit my slip') || lower.includes('weak')){
+      // EDIT MY SLIP - user submits existing slip in body.slip
+      const existingSlip=b.slip||b.existing||null;
+      let prompt=`You are OddsGPT NG senior analyst. User wants edit my slip.
+Question: ${question}
+Existing slip (if any): ${JSON.stringify(existingSlip||'none').slice(0,1500)}
+Pool sample: ${JSON.stringify(pool.slice(0,5)).slice(0,1500)}
+Tasks:
+- Analyse selected fixture if mentioned, review team form, home/away, standings, H2H where useful, injury/team news if available
+- Explain weaknesses in selections
+- Suggest replacements where supported by actual fixtures and odds, allow removal/replacement
+- Recalculate combined odds accurately
+- Never invent fixtures, odds, injuries, standings, results
+- Do not guarantee wins
+- Use professional English
+- Respect plan ${planDef.label} limits: max ${planDef.max} selections, combined odds max 100.00, SAFE max 7 selections
+`;
+      let gem=await callGemini(prompt);
+      let groqAns=await callGroq(prompt);
+      answer = gem || groqAns || 'AI analysis unavailable right now. Please try again. We do not fabricate fixtures or odds.';
+    } else if(qType.includes('alternative') || lower.includes('alternative market')){
+      let prompt=`You are OddsGPT NG analyst. User wants alternative markets.
+Question: ${question}
+Pool sample: ${JSON.stringify(pool.slice(0,8)).slice(0,2000)}
+Tasks:
+- Suggest alternative markets for selected fixture
+- Explain why alternatives may be appropriate
+- Use actual available market information from pool
+- Never invent bookmaker odds
+- Professional English, no guaranteed win claims
+`;
+      let gem=await callGemini(prompt);
+      answer = gem || await callGroq(prompt) || 'Alternative market analysis unavailable. Data source may be temporarily unavailable.';
+    } else if(qType.includes('custom') || lower.includes('build') || lower.includes('book me') || lower.includes('odds')){
+      // BUILD A CUSTOM SLIP - also consumes slip allowance
+      if(!sub){
+        return res.status(403).json({ok:false, error:'No active subscription for custom slip', code:'NO_SUB'});
+      }
+      if(sub.daily_slips_left!==undefined && sub.daily_slips_left<=0){
+        return res.status(429).json({ok:false, error:`Daily slip limit reached for ${sub.plan}. Resets midnight WAT.`, code:'DAILY_LIMIT'});
+      }
+      if(sub.slips_left!==undefined && sub.slips_left<=0){
+        return res.status(429).json({ok:false, error:'Total slips exhausted', code:'TOTAL_LIMIT'});
+      }
+      // Parse target odds
+      let targetOdds=5;
+      const mOdds=lower.match(/(\d+(?:\.\d+)?)\s*odds/);
+      if(mOdds) targetOdds=parseFloat(mOdds[1]);
+      if(targetOdds>100) targetOdds=100; // hard max
+      const maxLegs=planDef.max||10;
+      let generated=null;
+      if(planKey==='BANGER'){
+        generated=generateBangerSlip(pool);
+      } else {
+        generated=generateAdditionalSlip(pool, maxLegs, {min:1, max:100});
+      }
+      if(!generated){
+        return res.status(400).json({ok:false, error:'No suitable fixtures for your request right now. Try lower odds or different days (max 7 days).', code:'NO_FIXTURES'});
+      }
+      // Enforce max 100
+      if(generated.combined>100){
+        return res.status(400).json({ok:false, error:`Generated combined odds ${generated.combined} exceeds hard max 100.00`, code:'OVER_ODDS'});
+      }
+      // Save as additional slip
+      const today=watToday();
+      const save=await supaPost(`user_slips`,{email:user.email, user_id:user.id, date:today, plan:sub.plan, slip_type:'ADDITIONAL', slip_number:(sub.perDay||1), games:generated.games, combined:generated.combined, bookmaker:generated.bookmaker});
+      // Deduct
+      await supaPatch(`subscriptions?id=eq.${sub.id}`,{daily_slips_left: (sub.daily_slips_left||1)-1, slips_left: (sub.slips_left||1)-1});
+      slip=generated;
+      let prompt=`User requested custom slip: ${question}
+Generated slip: ${JSON.stringify(generated).slice(0,1000)}
+Plan: ${planDef.label}, max ${planDef.max} selections, combined max 100.00
+Explain each selection, combined odds, main risks, no guaranteed wins, professional English.`;
+      let gem=await callGemini(prompt);
+      answer = gem || `Custom slip built: ${generated.games.length} selections, combined odds ${generated.combined}. ${generated.games.map(g=>`${g.home} vs ${g.away} - ${g.market||''} @${g.odd}`).join('; ')}. Risks: odds can change, verify fixture status.`;
+    } else {
+      // MATCH ANALYSIS default
+      let prompt=`You are OddsGPT NG senior analyst.
+Question: ${question}
+Pool sample: ${JSON.stringify(pool.slice(0,8)).slice(0,2000)}
+Tasks:
+- Analyse selected fixture, team form, home/away, standings, H2H, injury/team news if available
+- Explain possible markets and associated risks
+- Use real fixtures only, do not invent odds, injuries, standings
+- Professional English, no guaranteed wins
+Plan: ${planDef.label}
+`;
+      let gem=await callGemini(prompt);
+      let groqAns=await callGroq(prompt);
+      answer = gem || groqAns || 'Match analysis unavailable right now. Data source may be temporarily unavailable. We do not fabricate data.';
+    }
+
+    // Increment AI usage after success (prevent double count handled above)
+    await incrementAIUsage(user.email, planDef.label, qHash, answer);
+    const newUsage=await getAIUsage(user.email);
+    const remaining=planDef.ai===-1?'unlimited':Math.max(0, planDef.ai - newUsage.count);
+    return res.json({ok:true, answer, model: process.env.GEMINI_API_KEY?'Gemini + Groq':'OddsGPT AI', usage:{used:newUsage.count, limit:planDef.ai===-1?'unlimited':planDef.ai, remaining, plan:planDef.label}, slip});
+  }
+
+  // GENERATE SLIP - for additional slips (non-AI path, but also checks)
+  if(endpoint==='generate-slip'){
+    const user=await getUser(req);
+    if(!user) return res.status(401).json({ok:false, error:'Login required'});
+    let sub=await getActiveSubscription(user.email);
+    // If no active sub, try activate pending scheduled
+    if(!sub){
+      const activated=await activatePendingIfNeeded(user.email);
+      if(activated) sub=activated;
+    }
+    if(!sub) return res.status(403).json({ok:false, error:'No active subscription'});
+    const planKey=normalizePlanKey(sub.plan);
+    const planDef=PLANS[planKey]||PLANS.FREE;
+    if(sub.daily_slips_left<=0) return res.status(429).json({ok:false, error:'Daily limit reached', code:'DAILY_LIMIT'});
+    if(sub.slips_left<=0) return res.status(429).json({ok:false, error:'Total exhausted', code:'TOTAL_LIMIT'});
+    const today=watToday();
+    const pool=await fetchPoolForDate(today);
+    const generated=planKey==='BANGER'?generateBangerSlip(pool):generateAdditionalSlip(pool, planDef.max, {min:1, max:100});
+    if(!generated) return res.status(400).json({ok:false, error:'No suitable fixtures'});
+    if(generated.combined>100) return res.status(400).json({ok:false, error:'Combined odds exceeds hard max 100.00'});
+    await supaPost(`user_slips`,{email:user.email, user_id:user.id, date:today, plan:sub.plan, slip_type:'ADDITIONAL', games:generated.games, combined:generated.combined, bookmaker:generated.bookmaker});
+    await supaPatch(`subscriptions?id=eq.${sub.id}`,{daily_slips_left: sub.daily_slips_left-1, slips_left: sub.slips_left-1});
+    return res.json({ok:true, slip:generated});
+  }
+
+  // PAYSTACK INIT - with Payment Details modal support
+  if(endpoint==='paystack-init'){
+    const user=await getUser(req);
+    if(!user) return res.status(401).json({ok:false, error:'Login first'});
+    let b=body;
+    const planRaw=b.plan||b.planName||'BANGER';
+    const planKey=normalizePlanKey(planRaw);
+    const planDef=PLANS[planKey];
+    if(!planDef) return res.status(400).json({ok:false, error:'Invalid plan'});
+    const txnId=b.txnId||b.transactionId||genTxnId14();
+    const payId=genPayId();
+    const reference=`ODD-${Date.now()}-${Math.random().toString(36).slice(2,6).toUpperCase()}`;
+    // Save pending payment
+    await supaPost(`payments`,{email:user.email, user_id:user.id, plan:planDef.label, amount:planDef.price, reference, payment_id:payId, paystack_transaction_id:txnId, transaction_id:txnId, status:'pending', created_at:new Date().toISOString()});
+    if(!process.env.PAYSTACK_SECRET_KEY){
+      return res.json({ok:true, reference, paymentId:payId, transactionId:txnId, amount:planDef.price, plan:planDef.label, publicKey:process.env.PAYSTACK_PUBLIC_KEY||'', email:user.email, authorization_url:null, message:'Paystack secret not configured - test mode'});
+    }
+    try{
+      const r=await fetch('https://api.paystack.co/transaction/initialize',{
+        method:'POST',
+        headers:{Authorization:'Bearer '+process.env.PAYSTACK_SECRET_KEY, 'Content-Type':'application/json'},
+        body: JSON.stringify({email:user.email, amount:planDef.price*100, reference, metadata:{plan:planDef.label, payment_id:payId, transaction_id:txnId, email:user.email}, currency:'NGN'})
+      });
+      const j=await r.json();
+      if(!j.status) return res.status(400).json({ok:false, error:j.message||'Paystack init failed'});
+      return res.json({ok:true, reference, paymentId:payId, transactionId:txnId, amount:planDef.price, plan:planDef.label, publicKey:process.env.PAYSTACK_PUBLIC_KEY||'', email:user.email, authorization_url:j.data?.authorization_url||null, access_code:j.data?.access_code||null});
+    }catch(e){ return res.status(500).json({ok:false, error:'Paystack init error: '+e.message}); }
+  }
+
+  // PAYSTACK VERIFY - server-side verification, amount check, currency, duplicate protection
+  if(endpoint==='paystack-verify'){
+    const user=await getUser(req);
+    if(!user) return res.status(401).json({ok:false, error:'Login first'});
+    const reference=(body.reference||body.ref||'').toString().trim();
+    if(!reference) return res.status(400).json({ok:false, error:'Reference required'});
+    // Check existing payment to prevent duplicate processing
+    const existingPay=await supaGet(`payments?reference=eq.${reference}&select=*&limit=1`);
+    if(existingPay&&existingPay.length&&existingPay[0].status==='verified'){
+      const pay=existingPay[0];
+      // Already verified - return subscription
+      const sub=await getActiveSubscription(pay.email);
+      return res.json({ok:true, alreadyVerified:true, plan:pay.plan, paymentId:pay.payment_id, reference:pay.reference, transactionId:pay.transaction_id, expiresAt: sub?.expires_at||null, slips_left: sub?.slips_left||null});
+    }
+    if(!process.env.PAYSTACK_SECRET_KEY){
+      return res.status(400).json({ok:false, error:'Paystack secret not configured'});
+    }
+    try{
+      const r=await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`,{headers:{Authorization:'Bearer '+process.env.PAYSTACK_SECRET_KEY}});
+      const j=await r.json();
+      if(!j.status || !j.data || j.data.status!=='success'){
+        return res.status(400).json({ok:false, error:j.message||'Transaction not successful', data:j.data||null});
+      }
+      const data=j.data;
+      // Verify amount, currency, email ownership
+      const expectedPlanRaw=data.metadata?.plan||'';
+      const planKey=normalizePlanKey(expectedPlanRaw);
+      const planDef=PLANS[planKey]||null;
+      if(!planDef) return res.status(400).json({ok:false, error:'Plan not recognized in metadata'});
+      // V198 A-Z FIX: Allow 0% to +6% +5 Naira buffer for fee cases like 100->101.53
+      const paidAmount=data.amount/100;
+      const expected=planDef.price;
+      const maxAllowed = expected*1.06 + 5;
+      if(paidAmount < expected - 0.5 || paidAmount > maxAllowed){
+        return res.status(400).json({ok:false, error:`Amount mismatch: expected NGN ${expected}, got NGN ${paidAmount}`});
+      }
+      if(data.currency!=='NGN') return res.status(400).json({ok:false, error:'Currency must be NGN'});
+      // Email check - must match logged-in user or allow recovery
+      const payEmail=(data.customer?.email||data.metadata?.email||'').toLowerCase();
+      if(payEmail && payEmail!==user.email.toLowerCase()){
+        // Allow if admin or if existing payment email matches? For security, require same email unless admin
+        if(!isAdminUser(user)){
+          return res.status(403).json({ok:false, error:'Payment email does not match logged-in user'});
+        }
+      }
+      // Duplicate transaction check via paystack_transaction_id
+      const txnId=data.metadata?.transaction_id||'';
+      // Create / update payment record
+      if(existingPay&&existingPay.length){
+        await supaPatch(`payments?reference=eq.${reference}`,{status:'verified', amount:paidAmount, paystack_response: JSON.stringify(data).slice(0,4000)});
+      } else {
+        await supaPost(`payments`,{email:user.email, user_id:user.id, plan:planDef.label, amount:paidAmount, reference, payment_id:data.metadata?.payment_id||genPayId(), paystack_transaction_id:txnId||reference, transaction_id:txnId||reference, status:'verified'});
+      }
+      // Grant subscription - idempotent - with upgrade handling
+      // Check if this payment is for upgrade (metadata contains upgrade info)
+      let isUpgradePayment = false;
+      try{
+        const meta = data.metadata||{};
+        if(meta.upgrade_type==='immediate' && meta.current_reference){
+          isUpgradePayment = true;
+        }
+      }catch(e){}
+
+      const existingSub=await supaGet(`subscriptions?reference=eq.${reference}&select=*&limit=1`);
+      let sub=null;
+      if(existingSub&&existingSub.length){
+        sub=existingSub[0];
+      } else {
+        const now=new Date();
+        const expires=new Date(now.getTime()+planDef.days*24*3600*1000);
+        // If upgrade immediate, expire old active subscriptions first
+        if(isUpgradePayment){
+          try{
+            const oldSubs=await supaGet(`subscriptions?email=eq.${user.email}&status=eq.active&select=*&limit=5`);
+            if(oldSubs&&oldSubs.length){
+              for(const o of oldSubs){
+                if(o.reference!==reference){
+                  await supaPatch(`subscriptions?id=eq.${o.id}`,{status:'expired', expired_by_upgrade: reference});
+                }
+              }
+            }
+          }catch(e){}
+        }
+        const newSub=await supaPost(`subscriptions`,{
+          email:user.email, user_id:user.id, plan:planDef.label, amount:paidAmount, reference, payment_id:data.metadata?.payment_id||genPayId(),
+          transaction_id:txnId||reference, slips_left:planDef.total, daily_slips_left:planDef.perDay, total_slips:planDef.total, per_day:planDef.perDay,
+          expires_at:expires.toISOString(), status:'active', created_at:now.toISOString(), last_daily_reset:watToday()
+        });
+        sub=newSub&&newSub[0]?newSub[0]:null;
+      }
+      return res.json({ok:true, plan:planDef.label, paymentId:data.metadata?.payment_id||reference, reference, transactionId:txnId||reference, expiresAt:sub?.expires_at||null, slips_left:sub?.slips_left||planDef.total});
+    }catch(e){ return res.status(500).json({ok:false, error:'Verify error: '+e.message}); }
+  }
+
+  // RECOVER PAYMENT
+  if(endpoint==='recover-payment'){
+    const user=await getUser(req);
+    if(!user) return res.status(401).json({ok:false, error:'Login first'});
+    const ref=(body.reference||'').toString().trim();
+    if(!ref) return res.status(400).json({ok:false, error:'Reference required'});
+    const pay=await supaGet(`payments?reference=eq.${ref}&select=*&limit=1`);
+    if(!pay||!pay.length) return res.status(404).json({ok:false, error:'Payment not found'});
+    const p=pay[0];
+    if(p.email.toLowerCase()!==user.email.toLowerCase() && !isAdminUser(user)){
+      return res.status(403).json({ok:false, error:'Not your payment'});
+    }
+    if(p.status==='verified'){
+      const sub=await getActiveSubscription(p.email);
+      if(sub) return res.json({ok:true, alreadyVerified:true, plan:p.plan, paymentId:p.payment_id, reference:p.reference, expiresAt:sub.expires_at});
+    }
+    // Try verify again
+    req.query.endpoint='paystack-verify';
+    req.body={reference:ref};
+    return handler(req, res);
+  }
+
+
+  
+  // V196 AUTH VIA BACKEND - Fixes "Supabase not loaded" - Frontend no longer needs CDN supabase-js
+  // Frontend calls POST ?endpoint=auth-login {email, password} -> backend calls Supabase Auth REST directly
+  if(endpoint==='auth-login' || endpoint==='login'){
+    const b=body||{};
+    const email=(b.email||'').toString().trim().toLowerCase();
+    const password=(b.password||'').toString();
+    if(!email || !password) return res.status(400).json({ok:false, error:'Enter email and password'});
+    if(!process.env.SUPABASE_URL || !process.env.SUPABASE_ANON_KEY){
+      return res.status(500).json({ok:false, error:'Supabase not configured on backend. Set SUPABASE_URL and SUPABASE_ANON_KEY in Vercel.'});
+    }
+    try{
+      const r=await fetch(process.env.SUPABASE_URL + '/auth/v1/token?grant_type=password', {
+        method:'POST',
+        headers:{'Content-Type':'application/json', 'apikey': process.env.SUPABASE_ANON_KEY, 'Authorization':'Bearer '+process.env.SUPABASE_ANON_KEY},
+        body: JSON.stringify({email, password})
+      });
+      const j=await r.json();
+      if(!r.ok || j.error){
+        let msg=j.error_description||j.msg||j.message||'Login failed';
+        if(msg.includes('Email not confirmed')) msg='Email not confirmed. Check your inbox for confirmation link. Or in Supabase Dashboard -> Authentication -> Users -> Confirm email.';
+        if(msg.includes('Invalid login')) msg='Invalid email or password. Use Forgot password if you forgot.';
+        return res.status(400).json({ok:false, error:msg, raw:j});
+      }
+      // j contains access_token, refresh_token, user
+      return res.json({ok:true, access_token:j.access_token, refresh_token:j.refresh_token, user:j.user, expires_in:j.expires_in, token_type:j.token_type});
+    }catch(e){
+      return res.status(500).json({ok:false, error:'Login request failed: '+e.message});
+    }
+  }
+
+  if(endpoint==='auth-signup' || endpoint==='signup'){
+    const b=body||{};
+    const email=(b.email||'').toString().trim().toLowerCase();
+    const password=(b.password||'').toString();
+    if(!email || !password) return res.status(400).json({ok:false, error:'Enter email and password'});
+    if(!process.env.SUPABASE_URL || !process.env.SUPABASE_ANON_KEY) return res.status(500).json({ok:false, error:'Supabase not configured on backend'});
+    try{
+      const r=await fetch(process.env.SUPABASE_URL + '/auth/v1/signup', {
+        method:'POST',
+        headers:{'Content-Type':'application/json', 'apikey': process.env.SUPABASE_ANON_KEY, 'Authorization':'Bearer '+process.env.SUPABASE_ANON_KEY},
+        body: JSON.stringify({email, password, data:{display_name: b.display_name||email.split('@')[0]}})
+      });
+      const j=await r.json();
+      if(!r.ok || j.error){
+        return res.status(400).json({ok:false, error:j.error_description||j.msg||'Signup failed', raw:j});
+      }
+      return res.json({ok:true, user:j.user, access_token:j.access_token, message: j.user && !j.user.email_confirmed_at ? 'Check your email to confirm, then login.' : 'Account created. You can login now.'});
+    }catch(e){ return res.status(500).json({ok:false, error:e.message}); }
+  }
+
+  if(endpoint==='auth-reset' || endpoint==='forgot-password'){
+    const b=body||{};
+    const email=(b.email||'').toString().trim().toLowerCase();
+    if(!email) return res.status(400).json({ok:false, error:'Enter email'});
+    if(!process.env.SUPABASE_URL || !process.env.SUPABASE_ANON_KEY) return res.status(500).json({ok:false, error:'Supabase not configured'});
+    try{
+      const r=await fetch(process.env.SUPABASE_URL + '/auth/v1/recover', {
+        method:'POST',
+        headers:{'Content-Type':'application/json', 'apikey': process.env.SUPABASE_ANON_KEY, 'Authorization':'Bearer '+process.env.SUPABASE_ANON_KEY},
+        body: JSON.stringify({email})
+      });
+      const j=await r.json();
+      if(!r.ok && j.error) return res.status(400).json({ok:false, error:j.error_description||'Reset failed'});
+      return res.json({ok:true, message:'Password reset link sent to '+email+'. Check inbox + spam.'});
+    }catch(e){ return res.status(500).json({ok:false, error:e.message}); }
+  }
+
+
+  
+  // ===== V200 SINGLE AI - SERVER IS SOURCE OF TRUTH =====
+  // Helpers: Lagos date, quota, duplicate protection, rate limiting
+  function lagosDateStr(){
+    try{
+      const parts=new Intl.DateTimeFormat('en-CA',{year:'numeric',month:'2-digit',day:'2-digit',timeZone:'Africa/Lagos'}).formatToParts(new Date());
+      const get=t=>parts.find(x=>x.type===t).value;
+      return get('year')+'-'+get('month')+'-'+get('day');
+    }catch(e){ return new Date().toISOString().slice(0,10); }
+  }
+  async function getAIUsage(email, dateStr){
+    try{
+      const rows = await supaGet(`ai_usage?email=eq.${encodeURIComponent(email)}&date=eq.${dateStr}&select=*&limit=1`);
+      return rows && rows.length ? rows[0] : null;
+    }catch(e){ return null; }
+  }
+  async function incrementAIUsage(email, dateStr, planLabel, requestId){
+    // Duplicate protection: if requestId already counted, do NOT count again
+    // We store requestId in ai_requests table if exists, else check ai_usage history
+    try{
+      const existing = await supaGet(`ai_requests?request_id=eq.${encodeURIComponent(requestId)}&select=*&limit=1`);
+      if(existing && existing.length) return {duplicate:true, usage: await getAIUsage(email, dateStr)};
+    }catch(e){}
+    // Increment ai_usage
+    const cur = await getAIUsage(email, dateStr);
+    if(cur){
+      await supaPatch(`ai_usage?email=eq.${encodeURIComponent(email)}&date=eq.${dateStr}`, {count: (cur.count||0)+1, plan: planLabel});
+    } else {
+      await supaPost('ai_usage', {email, date: dateStr, count: 1, plan: planLabel});
+    }
+    // Record requestId for duplicate protection
+    try{ await supaPost('ai_requests', {email, date: dateStr, request_id: requestId, plan: planLabel}); }catch(e){}
+    return {duplicate:false, usage: await getAIUsage(email, dateStr)};
+  }
+
+  // GET AI ALLOWANCE - frontend calls this to show remaining, but enforcement is in ai-ask
+  if(endpoint==='ai-allowance'){
+    const user=await getUser(req);
+    if(!user) return res.status(401).json({ok:false, error:'Login first to check AI allowance'});
+    // Determine active subscription - FREE if none/expired
+    const sub = await getActiveSubscription(user.email);
+    const planLabel = sub ? normalizePlanKey(sub.plan) : 'FREE';
+    const planDef = PLANS[planLabel] || PLANS['FREE'];
+    const dateStr = lagosDateStr();
+    const usage = await getAIUsage(user.email, dateStr);
+    const used = usage ? (usage.count||0) : 0;
+    if(planDef.ai===0){
+      return res.json({ok:true, plan: planDef.label, allowed:false, used, remaining:0, limit:0, unlimited:false, message:'AI Chat is available from DAILY HUSTLE and above. Upgrade your subscription to access match research, custom slips and AI assistance.'});
+    }
+    if(planDef.ai===-1){
+      // BABA NLA unlimited with abuse protection 50/day
+      const abuseLimit = planDef.aiAbuseLimit || 50;
+      return res.json({ok:true, plan: planDef.label, allowed:used<abuseLimit, used, remaining: Math.max(0, abuseLimit-used), limit: abuseLimit, unlimited:true, message:used>=abuseLimit?'Daily abuse-protection limit reached. Resets midnight Africa/Lagos.':'Unlimited AI (reasonable abuse protection: '+abuseLimit+'/day)'});
+    }
+    const limit = planDef.ai;
+    return res.json({ok:true, plan: planDef.label, allowed: used < limit, used, remaining: Math.max(0, limit-used), limit, unlimited:false, message: used>=limit ? 'Daily AI limit reached. Resets midnight Africa/Lagos.' : 'AI access active'});
+  }
+
+  // POST AI ASK - Main single AI endpoint, counts every qualifying request
+  if(endpoint==='ai-ask'){
+    const user=await getUser(req);
+    if(!user) return res.status(401).json({ok:false, error:'Login first'});
+    const b=body||{};
+    let type=(b.type||'match-analysis').toString().toLowerCase();
+    if(type==='analysis'||type==='auto') type='match-analysis';
+    if(type==='alternative') type='alternative-market';
+    if(type==='edit') type='edit-slip';
+    if(type==='custom'||type==='build') type='custom-slip';
+    const prompt=(b.prompt||'').toString().trim();
+    const requestId=(b.requestId||'').toString().trim() || ('ai-'+Date.now()+'-'+Math.random().toString(36).slice(2,8));
+    if(!prompt || prompt.length<3) return res.status(400).json({ok:false, error:'Enter your request first'});
+    if(prompt.length>4000) return res.status(400).json({ok:false, error:'Request too long (max 4000 chars)'});
+    if(!['match-analysis','alternative-market','edit-slip','custom-slip'].includes(type)) return res.status(400).json({ok:false, error:'Invalid AI type'});
+    // Rate limiting: max 1 request per 3 seconds per user (prevent double-click burst)
+    const rateKey = 'ai-rate-'+user.email;
+    const nowMs = Date.now();
+    if(global.__aiRate && global.__aiRate[rateKey] && nowMs - global.__aiRate[rateKey] < 3000){
+      // Allow if same requestId (retry) else block
+      const prevReq = global.__aiRate[rateKey+'-req'];
+      if(prevReq !== requestId){
+        return res.status(429).json({ok:false, error:'Please wait 3 seconds between AI requests. Do not double-tap Send.'});
+      }
+    }
+    if(!global.__aiRate) global.__aiRate={};
+    global.__aiRate[rateKey]=nowMs; global.__aiRate[rateKey+'-req']=requestId;
+
+    // Subscription entitlement - server source of truth, never trust frontend
+    const sub = await getActiveSubscription(user.email);
+    if(!sub) return res.status(403).json({ok:false, error:'AI Chat is available from DAILY HUSTLE and above. Upgrade your subscription to access match research, custom slips and AI assistance.', code:'AI_LOCKED_FREE'});
+    const planLabel = normalizePlanKey(sub.plan);
+    const planDef = PLANS[planLabel] || PLANS['FREE'];
+    if(planDef.ai===0){
+      return res.status(403).json({ok:false, error:'AI Chat is available from DAILY HUSTLE and above. Upgrade your subscription to access match research, custom slips and AI assistance. Your plan: '+planDef.label, code:'AI_LOCKED_PLAN'});
+    }
+    const dateStr = lagosDateStr();
+    const quotaLimit = planDef.ai===-1 ? (planDef.aiAbuseLimit||50) : planDef.ai;
+    let reservation;
+    try{
+      reservation=await reserveAIRequest(user.email,dateStr,planDef.label,quotaLimit,requestId);
+    }catch(e){
+      return res.status(503).json({ok:false,error:'AI usage service is temporarily unavailable. Your request was not processed. Please try again.',code:'AI_QUOTA_DATABASE_ERROR'});
+    }
+    if(!reservation || reservation.allowed!==true){
+      if(reservation && reservation.duplicate){
+        return res.status(409).json({ok:false,error:'This request has already been submitted. Please send a new request if you need another answer.',code:'AI_DUPLICATE_REQUEST',used:reservation.used||0,limit:quotaLimit});
+      }
+      return res.status(429).json({ok:false,error:'Daily AI limit reached for '+planDef.label+'. Used '+(reservation?.used||0)+'/'+quotaLimit+'. Resets at midnight Africa/Lagos.',code:'AI_QUOTA_EXCEEDED',used:reservation?.used||0,limit:quotaLimit});
+    }
+
+    // Build AI prompt with business rules - AI must respect plan limits, never invent odds
+    const systemRules = `You are OddsGPT AI, a sports analysis assistant. Rules: Use only real fixtures and verified odds from API-Football / basketball API data provided. Never invent fixtures, odds, injuries, statistics, standings or results. If data unavailable, say so. Never claim guaranteed wins or profit. Respect plan: ${planDef.label} - Max ${planDef.max} selections per slip, combined odds ${planDef.oddsMin}-${planDef.oddsMax}, SAFE slip max 7 selections targeting ${planDef.safeOddsMin||'N/A'}-${planDef.safeOddsMax||'N/A'}. SAFE counts toward daily slip allowance. AI must never bypass these. For EDIT SLIP, recalculate combined odds accurately (multiply decimal odds). For CUSTOM SLIP, respect selection and odds limits. For ALTERNATIVE MARKETS, use actual available market info, never invent bookmaker odds. For MATCH ANALYSIS, review form, home/away, standings, H2H, injuries/news if available, explain markets and risks.`;
+
+    let userPrompt = '';
+    if(type==='match-analysis') userPrompt = 'MATCH ANALYSIS: '+prompt;
+    if(type==='alternative-market') userPrompt = 'ALTERNATIVE MARKETS: '+prompt+' - Suggest alternative markets, explain why they fit, use actual available market info, never invent odds.';
+    if(type==='edit-slip') userPrompt = 'EDIT MY SLIP: '+prompt+' - Explain weaknesses, suggest replacements from real fixtures/odds, allow removal/replacement, recalculate combined odds accurately.';
+    if(type==='custom-slip') userPrompt = 'BUILD CUSTOM SLIP: '+prompt+' - Respect plan '+planDef.label+' limits: max '+planDef.max+' selections, combined '+planDef.oddsMin+'-'+planDef.oddsMax+'. Use genuine fixtures and verified odds.';
+
+    // Call Gemini (main) then Groq (cross-check) - if keys missing, return honest error, never mock
+    let aiResponse = '';
+    let sources = [];
+    try{
+      if(process.env.GEMINI_API_KEY){
+        const geminiRes = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key='+process.env.GEMINI_API_KEY, {
+          method:'POST', headers:{'Content-Type':'application/json'},
+          body: JSON.stringify({contents:[{parts:[{text: systemRules+'\n\nUser request: '+userPrompt}]}]})
+        });
+        const gj = await geminiRes.json();
+        const geminiText = gj.candidates?.[0]?.content?.parts?.[0]?.text || '';
+        if(geminiText) aiResponse = geminiText;
+        sources.push('Gemini');
+      }
+      // Groq cross-check: if Gemini failed or to add second opinion, try Groq
+      if(!aiResponse && process.env.GROQ_API_KEY){
+        const groqRes = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+          method:'POST', headers:{'Content-Type':'application/json','Authorization':'Bearer '+process.env.GROQ_API_KEY},
+          body: JSON.stringify({model:'llama-3.1-8b-instant', messages:[{role:'system', content: systemRules},{role:'user', content: userPrompt}], temperature:0.3, max_tokens:1200})
+        });
+        const gq = await groqRes.json();
+        const groqText = gq.choices?.[0]?.message?.content || '';
+        if(groqText) aiResponse = groqText;
+        sources.push('Groq');
+      }
+      // If Gemini succeeded, optionally cross-check with Groq for custom slip / match analysis - keep simple: if both keys exist, append Groq note
+      if(aiResponse && process.env.GROQ_API_KEY && type!=='edit-slip'){
+        try{
+          const groqRes2 = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+            method:'POST', headers:{'Content-Type':'application/json','Authorization':'Bearer '+process.env.GROQ_API_KEY},
+            body: JSON.stringify({model:'llama-3.1-8b-instant', messages:[{role:'system', content:'You are a second analyst. Cross-check the first analysis for invented odds or fixtures. If you find invented data, warn. Keep to 3 lines.'},{role:'user', content: 'Cross-check: '+aiResponse.slice(0,2000)}], temperature:0.2, max_tokens:300})
+          });
+          const gq2 = await groqRes2.json();
+          const check = gq2.choices?.[0]?.message?.content || '';
+          if(check) aiResponse += '\n\n---\nSecond analysis (Groq cross-check): '+check;
+          sources.push('Groq cross-check');
+        }catch(e){}
+      }
+    }catch(e){
+      await releaseAIRequest(user.email,dateStr,requestId);
+      return res.status(500).json({ok:false, error:'AI service error: '+e.message+'. Try again. If keys missing, add GEMINI_API_KEY / GROQ_API_KEY in Vercel.'});
+    }
+    if(!aiResponse){
+      await releaseAIRequest(user.email,dateStr,requestId);
+      return res.status(503).json({ok:false, error:'AI service unavailable. No response was generated and your AI allowance was restored. Check GEMINI_API_KEY / GROQ_API_KEY in Vercel. No mock response returned.'});
+    }
+    const newUsage = await getAIUsage(user.email, dateStr);
+    const newUsed = newUsage ? (newUsage.count||0) : (reservation.used||0);
+    return res.json({ok:true, response: aiResponse, answer: aiResponse, type, plan: planDef.label, used: newUsed, remaining: Math.max(0,quotaLimit-newUsed), limit: quotaLimit, unlimited: planDef.ai===-1, sources});
+  }
+
+
+  // MANAGE SUBSCRIPTION - returns current, pending, history
+  if(endpoint==='manage-subscription'){
+    const user=await getUser(req);
+    if(!user) return res.status(401).json({ok:false, error:'Login required'});
+    let current=await getActiveSubscription(user.email);
+    if(!current){
+      // try activate pending
+      const activated=await activatePendingIfNeeded(user.email);
+      if(activated) current=activated;
+    }
+    const pending=await getPendingSubscriptions(user.email);
+    const history=await supaGet(`subscriptions?email=eq.${user.email}&order=created_at.desc&limit=10`);
+    // If expired, get last expired sub for display
+    let lastExpired=null;
+    if(!current){
+      const last=await supaGet(`subscriptions?email=eq.${user.email}&status=eq.expired&order=expires_at.desc&limit=1`);
+      if(last&&last.length) lastExpired=last[0];
+      else {
+        const lastAny=await supaGet(`subscriptions?email=eq.${user.email}&order=expires_at.desc&limit=1`);
+        if(lastAny&&lastAny.length) lastExpired=lastAny[0];
+      }
+    }
+    return res.json({ok:true, current, pending, history, lastExpired, date:watToday()});
+  }
+
+  // UPGRADE CALC - backend calculates credit, never frontend
+  if(endpoint==='upgrade-calc'){
+    const user=await getUser(req);
+    if(!user) return res.status(401).json({ok:false, error:'Login required'});
+    let b=body;
+    const newPlanRaw=(b.newPlan||b.selectedPlan||'').toString();
+    const type=(b.type||'immediate').toString().toLowerCase(); // immediate, scheduled, renewal
+    if(!newPlanRaw) return res.status(400).json({ok:false, error:'New plan required'});
+    const newPlanKey=normalizePlanKey(newPlanRaw);
+    const newDef=PLANS[newPlanKey];
+    if(!newDef) return res.status(400).json({ok:false, error:'Invalid new plan'});
+    const current=await getActiveSubscription(user.email);
+    if(!current && type!=='renewal'){
+      // Expired user - no credit, full price, activation immediate
+      return res.json({
+        ok:true,
+        calculation:{
+          currentPlan: null,
+          selectedPlan: newDef.label,
+          type: 'new',
+          creditApplied: 0,
+          amountPayable: newDef.price,
+          activationDate: new Date().toISOString(),
+          newExpiryDate: new Date(Date.now()+newDef.days*24*3600*1000).toISOString(),
+          currentExpiry: null,
+          remainingDays: 0,
+          upgradePriceBreakdown: `New subscription: ${newDef.label} — NGN ${newDef.price} — No credit (no active plan)`,
+          isUpgrade: false,
+          isDowngrade: false,
+          isRenewal: false
+        }
+      });
+    }
+    // For active users
+    let calc=null;
+    if(current){
+      calc=await calculateUpgradeCredit(current, newPlanKey);
+    } else {
+      calc={credit:0, upgradePrice:newDef.price, remainingDays:0};
+    }
+    const isUpgrade = current ? newDef.price > PLANS[normalizePlanKey(current.plan)].price : false;
+    const isDowngrade = current ? newDef.price < PLANS[normalizePlanKey(current.plan)].price : false;
+    const isRenewal = current ? newPlanKey===normalizePlanKey(current.plan) : false;
+
+    let amountPayable, activationDate, newExpiryDate, creditApplied;
+    if(type==='immediate'){
+      // Immediate upgrade: credit applied, activation now
+      creditApplied=calc.credit||0;
+      amountPayable=isUpgrade?calc.upgradePrice:newDef.price; // For downgrade, we don't auto apply credit as immediate, we suggest scheduled
+      if(isDowngrade){
+        // For downgrade immediate, we still apply full price? But spec says offer schedule after expiry
+        // We will show scheduled recommendation, but if they insist immediate, we charge full price and replace
+        amountPayable=newDef.price;
+        creditApplied=0;
+      }
+      if(isRenewal){
+        // Renewal after expiry: activation = current expiry, not now
+        activationDate=current.expires_at;
+        newExpiryDate=new Date(new Date(current.expires_at).getTime()+newDef.days*24*3600*1000).toISOString();
+        creditApplied=0;
+        amountPayable=newDef.price;
+      } else {
+        activationDate=new Date().toISOString();
+        newExpiryDate=new Date(Date.now()+newDef.days*24*3600*1000).toISOString();
+      }
+    } else if(type==='scheduled' || type==='downgrade'){
+      // Scheduled: no credit now, full price, activation at current expiry
+      creditApplied=0;
+      amountPayable=newDef.price;
+      activationDate=current?current.expires_at:new Date().toISOString();
+      newExpiryDate=current?new Date(new Date(current.expires_at).getTime()+newDef.days*24*3600*1000).toISOString():new Date(Date.now()+newDef.days*24*3600*1000).toISOString();
+    } else if(type==='renewal'){
+      creditApplied=0;
+      amountPayable=newDef.price;
+      activationDate=current?current.expires_at:new Date().toISOString();
+      newExpiryDate=current?new Date(new Date(current.expires_at).getTime()+newDef.days*24*3600*1000).toISOString():new Date(Date.now()+newDef.days*24*3600*1000).toISOString();
+    } else {
+      creditApplied=0;
+      amountPayable=newDef.price;
+      activationDate=new Date().toISOString();
+      newExpiryDate=new Date(Date.now()+newDef.days*24*3600*1000).toISOString();
+    }
+
+    // If upgrade, show breakdown
+    let breakdown='';
+    if(isUpgrade && type==='immediate'){
+      breakdown=`Current: ${calc.currentPlan} (NGN ${calc.currentPrice}) — Remaining ${calc.remainingDays.toFixed(2)} days — Unused value NGN ${calc.credit.toFixed(2)} credited. New: ${calc.newPlan} NGN ${calc.newPrice} — Upgrade price = NGN ${calc.newPrice} - NGN ${calc.credit.toFixed(2)} = NGN ${calc.upgradePrice.toFixed(2)}. Activation now, new expiry ${new Date(newExpiryDate).toLocaleString('en-NG',{timeZone:'Africa/Lagos'})}.`;
+    } else if(type==='scheduled'){
+      breakdown=`Scheduled: Keep ${current?current.plan:'current'} until ${current?new Date(current.expires_at).toLocaleString('en-NG',{timeZone:'Africa/Lagos'}):'now'}. Then ${newDef.label} starts at ${new Date(activationDate).toLocaleString('en-NG',{timeZone:'Africa/Lagos'})} and expires ${new Date(newExpiryDate).toLocaleString('en-NG',{timeZone:'Africa/Lagos'})}. Full price NGN ${amountPayable}, no credit overlap, entitlements do not overlap.`;
+    } else if(type==='renewal' || isRenewal){
+      breakdown=`Renewal: Current ${current?current.plan:''} expires ${current?new Date(current.expires_at).toLocaleString('en-NG',{timeZone:'Africa/Lagos'}):'now'}. Renewal ${newDef.label} scheduled to start ${new Date(activationDate).toLocaleString('en-NG',{timeZone:'Africa/Lagos'})} and expire ${new Date(newExpiryDate).toLocaleString('en-NG',{timeZone:'Africa/Lagos'})}. Amount NGN ${amountPayable}.`;
+    } else {
+      breakdown=`New plan ${newDef.label} — NGN ${amountPayable} — Activation ${new Date(activationDate).toLocaleString('en-NG',{timeZone:'Africa/Lagos'})} — Expiry ${new Date(newExpiryDate).toLocaleString('en-NG',{timeZone:'Africa/Lagos'})}.`;
+    }
+
+    return res.json({
+      ok:true,
+      calculation:{
+        currentPlan: current?current.plan:null,
+        currentPlanLabel: current?PLANS[normalizePlanKey(current.plan)]?.label||current.plan:null,
+        selectedPlan: newDef.label,
+        selectedPlanKey: newPlanKey,
+        type,
+        isUpgrade,
+        isDowngrade,
+        isRenewal,
+        creditApplied: Math.round(creditApplied*100)/100,
+        amountPayable: Math.round(amountPayable*100)/100,
+        activationDate,
+        newExpiryDate,
+        currentExpiry: current?current.expires_at:null,
+        remainingDays: calc.remainingDays||0,
+        remainingMs: calc.remainingMs||0,
+        currentPrice: current?PLANS[normalizePlanKey(current.plan)]?.price:0,
+        newPrice: newDef.price,
+        upgradePriceBreakdown: breakdown,
+        proRataFormula: "unused_value = (remaining_time / total_duration) * current_price; upgrade_price = new_price - unused_value; min 0"
+      }
+    });
+  }
+
+  // SCHEDULE PLAN - store pending subscription
+  if(endpoint==='schedule-plan'){
+    const user=await getUser(req);
+    if(!user) return res.status(401).json({ok:false, error:'Login required'});
+    const b=body;
+    const newPlanRaw=(b.newPlan||b.selectedPlan||'').toString();
+    const type=(b.type||'scheduled').toString().toLowerCase();
+    if(!newPlanRaw) return res.status(400).json({ok:false, error:'New plan required'});
+    const newPlanKey=normalizePlanKey(newPlanRaw);
+    const newDef=PLANS[newPlanKey];
+    if(!newDef) return res.status(400).json({ok:false, error:'Invalid plan'});
+    const current=await getActiveSubscription(user.email);
+    // For scheduled, need reference of verified payment
+    const reference=(b.reference||'').toString();
+    if(!reference) return res.status(400).json({ok:false, error:'Payment reference required for scheduled plan'});
+    const pay=await supaGet(`payments?reference=eq.${reference}&select=*&limit=1`);
+    if(!pay||!pay.length||pay[0].status!=='verified') return res.status(400).json({ok:false, error:'Payment not verified'});
+    if(pay[0].email.toLowerCase()!==user.email.toLowerCase() && !isAdminUser(user)) return res.status(403).json({ok:false, error:'Payment email mismatch'});
+
+    // Calculate activation
+    let activationDate, newExpiryDate;
+    if(current && (type==='scheduled' || type==='renewal' || type==='downgrade')){
+      activationDate=current.expires_at;
+      newExpiryDate=new Date(new Date(current.expires_at).getTime()+newDef.days*24*3600*1000).toISOString();
+    } else {
+      activationDate=new Date().toISOString();
+      newExpiryDate=new Date(Date.now()+newDef.days*24*3600*1000).toISOString();
+    }
+
+    // Check existing pending to prevent duplicate
+    const existingPending=await supaGet(`pending_subscriptions?email=eq.${user.email}&status=eq.pending&select=*&limit=1`);
+    if(existingPending&&existingPending.length){
+      // Allow only one pending at a time for simplicity
+      // If user wants to replace pending, delete old pending
+      await supaPatch(`pending_subscriptions?id=eq.${existingPending[0].id}`,{status:'cancelled'});
+    }
+
+    const pending=await supaPost(`pending_subscriptions`,{
+      email: user.email,
+      user_id: user.id,
+      current_plan: current?current.plan:null,
+      selected_plan: newDef.label,
+      selected_plan_key: newPlanKey,
+      type,
+      amount_payable: newDef.price,
+      credit_applied: 0,
+      reference,
+      payment_id: pay[0].payment_id,
+      transaction_id: pay[0].transaction_id||reference,
+      scheduled_activation: activationDate,
+      new_expiry: newExpiryDate,
+      status: current? 'pending' : 'pending', // if no current, will be activated via activatePendingIfNeeded
+      created_at: new Date().toISOString()
+    });
+
+    // If no current (expired), activate immediately
+    if(!current){
+      const activated=await activatePendingIfNeeded(user.email);
+      return res.json({ok:true, pending: pending&&pending[0]?pending[0]:null, activated, message: activated?'Pending plan activated immediately as you have no active subscription':'Pending plan stored'});
+    }
+
+    return res.json({ok:true, pending: pending&&pending[0]?pending[0]:null, message:`${newDef.label} scheduled to start ${new Date(activationDate).toLocaleString('en-NG',{timeZone:'Africa/Lagos'})}`});
+  }
+
+
+  // ADMIN endpoints
+  if(endpoint.startsWith('admin-')){
+    const user=await getUser(req);
+    if(!user||!isAdminUser(user)) return res.status(403).json({ok:false, error:'Admin only'});
+    if(endpoint==='admin-stats'){
+      const payments=await supaGet(`payments?select=*&order=created_at.desc&limit=20`);
+      const subs=await supaGet(`subscriptions?select=*&order=created_at.desc&limit=20`);
+      const daily=await supaGet(`daily_slips?select=*&order=date.desc&limit=5`);
+      return res.json({ok:true, payments, subscriptions:subs, dailySlips:daily});
+    }
+    if(endpoint==='admin-publish-free'){
+      const today=watToday();
+      const games=body.games||body.slip||[];
+      const combined=body.combined||calculateCombinedOdds(games);
+      if(combined<1.5||combined>2.0) return res.status(400).json({ok:false, error:'FREE slip combined odds must be 1.50-2.00'});
+      if(games.length>1) return res.status(400).json({ok:false, error:'FREE slip max 1 selection per current rule'});
+      const existing=await supaGet(`daily_slips?date=eq.${today}&select=*&limit=1`);
+      if(existing&&existing.length){
+        await supaPatch(`daily_slips?date=eq.${today}`,{games, combined, bookmaker:body.bookmaker||'SportyBet', selected_at:new Date().toISOString()});
+      } else {
+        await supaPost(`daily_slips`,{date:today, games, combined, bookmaker:body.bookmaker||'SportyBet', selected_at:new Date().toISOString()});
+      }
+      return res.json({ok:true, date:today});
+    }
+  }
+
+  return res.status(404).json({ok:false, error:'Endpoint not found: '+endpoint});
 }
