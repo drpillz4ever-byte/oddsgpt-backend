@@ -28,11 +28,22 @@ The application currently uses the `endpoint` query parameter for its API routes
 
 ## Scheduled collection
 
-The current Vercel cron entry calls:
+The Vercel cron calls `/api/index?endpoint=collect-fixtures` at `0 10 * * *` (10:00 UTC / 11:00 AM Africa/Lagos). The repair branch now contains an authenticated collector for the next eight calendar dates (today plus seven days):
 
-`/api/index?endpoint=collect-fixtures`
+- Football: API-Football `GET /fixtures?date=YYYY-MM-DD`.
+- Basketball: API-Sports Basketball `GET /games?date=YYYY-MM-DD&timezone=Africa/Lagos`.
+- Both use the existing `API_FOOTBALL_KEY` / `API_BASKETBALL_KEY` and `x-apisports-key` header.
+- Fixtures are normalized and upserted into the additive `fixture_cache` table using provider fixture IDs. A failed provider request does not delete or overwrite previously cached dates.
+- Bookmaker odds are not collected by this route. The cache deliberately stores `odds: null` and empty markets until a verified odds feed is implemented.
 
-at `0 10 * * *` (10:00 UTC / 11:00 AM Africa/Lagos). **The current handler does not yet implement a `collect-fixtures` route**, so this cron is not a working fixture-collection pipeline. Do not rely on it until the route is implemented, tested against the configured football and basketball providers, and verified to write to the intended Supabase tables idempotently.
+Before testing the cron on a preview deployment:
+
+1. Apply `migrations/2026-11-29-fixture-cache.sql` to the preview Supabase database (or review and apply it as an additive migration to the intended database). It creates only `fixture_cache`; it does not alter customer, payment, or subscription records.
+2. Set a strong `CRON_SECRET` in Vercel Preview and Production environments. Vercel sends this as `Authorization: Bearer <CRON_SECRET>` for cron requests.
+3. Verify provider keys and database access using the preview deployment, then invoke the collector and inspect the returned per-date/per-sport counts.
+4. Do not rely on the schedule until a successful preview run confirms fixture rows are written and repeated runs upsert without duplicates.
+
+The current daily collection schedule is 11:00 WAT. FREE/SAFE publication and daily quota reset remain a separate 11:10 WAT workflow and are not implemented by this cron.
 
 ## Environment variables
 
