@@ -241,7 +241,7 @@ async function fetchPoolForDate(dateStr){
     if(Array.isArray(cand) && cand.length) return cand;
   }
   // Read the scheduled collector cache before making any provider request.
-  const cached=await supaGet(`fixture_cache?date=eq.${dateStr}&sport=eq.football&select=fixture&order=fixture->>kickoff.asc`);
+  const cached=await supaGet(`fixture_cache?date=eq.${dateStr}&sport=eq.football&select=fixture&order=collected_at.asc`);
   if(Array.isArray(cached)&&cached.length){
     return cached.map(row=>row.fixture||{}).filter(f=>f.provider_fixture_id&&f.home&&f.away).map(f=>({
       id:f.provider_fixture_id, provider:f.provider, sport:'football',
@@ -564,6 +564,17 @@ export default async function handler(req, res){
     return res.json({ok:true, footballKey:!!process.env.API_FOOTBALL_KEY, basketballKey:!!process.env.API_BASKETBALL_KEY, geminiKey:!!process.env.GEMINI_API_KEY, groqKey:!!process.env.GROQ_API_KEY, paystackKey:!!process.env.PAYSTACK_SECRET_KEY});
   }
   if(endpoint==='warmup'){ return res.json({ok:true, date:watToday()}); }
+
+  if(endpoint==='cached-fixtures'){
+    const sport=String((req.query&&req.query.sport)||'football').toLowerCase();
+    if(!['football','basketball'].includes(sport)) return res.status(400).json({ok:false,error:'sport must be football or basketball'});
+    const date=String((req.query&&req.query.date)||watToday());
+    if(!/^\\d{4}-\\d{2}-\\d{2}$/.test(date)) return res.status(400).json({ok:false,error:'date must be YYYY-MM-DD'});
+    const cached=await supaGetDetailed(`fixture_cache?date=eq.${date}&sport=eq.${sport}&select=fixture,provider_fixture_id,provider,collected_at&order=collected_at.desc`);
+    if(!cached.ok) return res.status(500).json({ok:false,error:'Could not read cached fixtures',details:cached.error});
+    const fixtures=(cached.data||[]).map(row=>row.fixture||{}).filter(f=>f.provider_fixture_id&&f.home&&f.away);
+    return res.json({ok:true,date,sport,count:fixtures.length,fixtures,source:'supabase-cache',oddsAvailable:false});
+  }
 
   if(endpoint==='collect-fixtures'){
     const cronSecret=process.env.CRON_SECRET;
