@@ -240,7 +240,17 @@ async function fetchPoolForDate(dateStr){
     if(typeof cand==='string'){ try{ cand=JSON.parse(cand);}catch(e){} }
     if(Array.isArray(cand) && cand.length) return cand;
   }
-  // If no pool, fetch from API-Football (2 calls per day pooled)
+  // Read the scheduled collector cache before making any provider request.
+  const cached=await supaGet(`fixture_cache?date=eq.${dateStr}&sport=eq.football&select=fixture&order=fixture->>kickoff.asc`);
+  if(Array.isArray(cached)&&cached.length){
+    return cached.map(row=>row.fixture||{}).filter(f=>f.provider_fixture_id&&f.home&&f.away).map(f=>({
+      id:f.provider_fixture_id, provider:f.provider, sport:'football',
+      home:f.home, away:f.away, league:f.league||'', time:f.kickoff||'',
+      status:f.status||'NS', odds:null, markets:[], league_id:f.league_id,
+      home_id:f.home_id, away_id:f.away_id, country:f.country||''
+    })).filter(isFixtureValid);
+  }
+  // Fallback only when no cached football fixtures exist.
   if(!process.env.API_FOOTBALL_KEY) return [];
   try{
     const r = await fetch(`https://v3.football.api-sports.io/fixtures?date=${dateStr}`,{headers:{'x-apisports-key':process.env.API_FOOTBALL_KEY}});
