@@ -766,10 +766,12 @@ Plan: ${planDef.label}
       const planKey=normalizePlanKey(expectedPlanRaw);
       const planDef=PLANS[planKey]||null;
       if(!planDef) return res.status(400).json({ok:false, error:'Plan not recognized in metadata'});
-      // Amount check - allow small tolerance (Paystack amount is kobo)
+      // V198 A-Z FIX: Allow 0% to +6% +5 Naira buffer for fee cases like 100->101.53
       const paidAmount=data.amount/100;
-      if(Math.abs(paidAmount - planDef.price)>1){
-        return res.status(400).json({ok:false, error:`Amount mismatch: expected NGN ${planDef.price}, got NGN ${paidAmount}`});
+      const expected=planDef.price;
+      const maxAllowed = expected*1.06 + 5;
+      if(paidAmount < expected - 0.5 || paidAmount > maxAllowed){
+        return res.status(400).json({ok:false, error:`Amount mismatch: expected NGN ${expected}, got NGN ${paidAmount}`});
       }
       if(data.currency!=='NGN') return res.status(400).json({ok:false, error:'Currency must be NGN'});
       // Email check - must match logged-in user or allow recovery
@@ -849,6 +851,75 @@ Plan: ${planDef.label}
     req.query.endpoint='paystack-verify';
     req.body={reference:ref};
     return handler(req, res);
+  }
+
+
+  
+  // V196 AUTH VIA BACKEND - Fixes "Supabase not loaded" - Frontend no longer needs CDN supabase-js
+  // Frontend calls POST ?endpoint=auth-login {email, password} -> backend calls Supabase Auth REST directly
+  if(endpoint==='auth-login' || endpoint==='login'){
+    const b=body||{};
+    const email=(b.email||'').toString().trim().toLowerCase();
+    const password=(b.password||'').toString();
+    if(!email || !password) return res.status(400).json({ok:false, error:'Enter email and password'});
+    if(!process.env.SUPABASE_URL || !process.env.SUPABASE_ANON_KEY){
+      return res.status(500).json({ok:false, error:'Supabase not configured on backend. Set SUPABASE_URL and SUPABASE_ANON_KEY in Vercel.'});
+    }
+    try{
+      const r=await fetch(process.env.SUPABASE_URL + '/auth/v1/token?grant_type=password', {
+        method:'POST',
+        headers:{'Content-Type':'application/json', 'apikey': process.env.SUPABASE_ANON_KEY, 'Authorization':'Bearer '+process.env.SUPABASE_ANON_KEY},
+        body: JSON.stringify({email, password})
+      });
+      const j=await r.json();
+      if(!r.ok || j.error){
+        let msg=j.error_description||j.msg||j.message||'Login failed';
+        if(msg.includes('Email not confirmed')) msg='Email not confirmed. Check your inbox for confirmation link. Or in Supabase Dashboard -> Authentication -> Users -> Confirm email.';
+        if(msg.includes('Invalid login')) msg='Invalid email or password. Use Forgot password if you forgot.';
+        return res.status(400).json({ok:false, error:msg, raw:j});
+      }
+      // j contains access_token, refresh_token, user
+      return res.json({ok:true, access_token:j.access_token, refresh_token:j.refresh_token, user:j.user, expires_in:j.expires_in, token_type:j.token_type});
+    }catch(e){
+      return res.status(500).json({ok:false, error:'Login request failed: '+e.message});
+    }
+  }
+
+  if(endpoint==='auth-signup' || endpoint==='signup'){
+    const b=body||{};
+    const email=(b.email||'').toString().trim().toLowerCase();
+    const password=(b.password||'').toString();
+    if(!email || !password) return res.status(400).json({ok:false, error:'Enter email and password'});
+    if(!process.env.SUPABASE_URL || !process.env.SUPABASE_ANON_KEY) return res.status(500).json({ok:false, error:'Supabase not configured on backend'});
+    try{
+      const r=await fetch(process.env.SUPABASE_URL + '/auth/v1/signup', {
+        method:'POST',
+        headers:{'Content-Type':'application/json', 'apikey': process.env.SUPABASE_ANON_KEY, 'Authorization':'Bearer '+process.env.SUPABASE_ANON_KEY},
+        body: JSON.stringify({email, password, data:{display_name: b.display_name||email.split('@')[0]}})
+      });
+      const j=await r.json();
+      if(!r.ok || j.error){
+        return res.status(400).json({ok:false, error:j.error_description||j.msg||'Signup failed', raw:j});
+      }
+      return res.json({ok:true, user:j.user, access_token:j.access_token, message: j.user && !j.user.email_confirmed_at ? 'Check your email to confirm, then login.' : 'Account created. You can login now.'});
+    }catch(e){ return res.status(500).json({ok:false, error:e.message}); }
+  }
+
+  if(endpoint==='auth-reset' || endpoint==='forgot-password'){
+    const b=body||{};
+    const email=(b.email||'').toString().trim().toLowerCase();
+    if(!email) return res.status(400).json({ok:false, error:'Enter email'});
+    if(!process.env.SUPABASE_URL || !process.env.SUPABASE_ANON_KEY) return res.status(500).json({ok:false, error:'Supabase not configured'});
+    try{
+      const r=await fetch(process.env.SUPABASE_URL + '/auth/v1/recover', {
+        method:'POST',
+        headers:{'Content-Type':'application/json', 'apikey': process.env.SUPABASE_ANON_KEY, 'Authorization':'Bearer '+process.env.SUPABASE_ANON_KEY},
+        body: JSON.stringify({email})
+      });
+      const j=await r.json();
+      if(!r.ok && j.error) return res.status(400).json({ok:false, error:j.error_description||'Reset failed'});
+      return res.json({ok:true, message:'Password reset link sent to '+email+'. Check inbox + spam.'});
+    }catch(e){ return res.status(500).json({ok:false, error:e.message}); }
   }
 
 
