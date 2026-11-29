@@ -324,9 +324,11 @@ function generateSafeSlip(candidates){
   if(!valid.length) return null;
   // Try to build 2-3 selections to hit 2-3 odds: use odds around 1.3-1.5
   let selected=[];
+  const usedFixtureIds=new Set();
   let combined=1;
   for(const g of valid){
     if(selected.length>=7) break;
+    if(usedFixtureIds.has(String(g.id))) continue;
     const odd = Number(g.odd??g.odds);
     const market=String(g.market||g.selection||'').trim();
     const bookmaker=String(g.bookmaker||'').trim();
@@ -336,6 +338,7 @@ function generateSafeSlip(candidates){
     const newCombined = combined*odd;
     if(newCombined>3.00) continue;
     selected.push({...g, odd: Math.round(odd*100)/100, market, bookmaker});
+    usedFixtureIds.add(String(g.id));
     combined=newCombined;
     if(combined>=2.00 && combined<=3.00 && selected.length>=1) break;
   }
@@ -358,9 +361,11 @@ function generateAdditionalSlip(candidates, maxLegs, targetRange){
   if(!valid.length) return null;
   const maxOdds=100;
   let selected=[];
+  const usedFixtureIds=new Set();
   let combined=1;
   for(const g of valid){
     if(selected.length>=maxLegs) break;
+    if(usedFixtureIds.has(String(g.id))) continue;
     const odd=Number(g.odd??g.odds);
     const market=String(g.market||g.selection||'').trim();
     const bookmaker=String(g.bookmaker||'').trim();
@@ -369,6 +374,7 @@ function generateAdditionalSlip(candidates, maxLegs, targetRange){
     const newCombined=combined*odd;
     if(newCombined>maxOdds) continue;
     selected.push({...g, odd: Math.round(odd*100)/100, market, bookmaker});
+    usedFixtureIds.add(String(g.id));
     combined=newCombined;
     if(combined>= (targetRange?.min||1) && combined<= (targetRange?.max||100) ) {
       if(Math.random()>0.5) break;
