@@ -766,11 +766,22 @@ Plan: ${planDef.label}
       const planKey=normalizePlanKey(expectedPlanRaw);
       const planDef=PLANS[planKey]||null;
       if(!planDef) return res.status(400).json({ok:false, error:'Plan not recognized in metadata'});
-      // Amount check - allow small tolerance (Paystack amount is kobo)
+      // Amount check - Paystack fee tolerant (FIX for 101.53 on 100 plan)
+      // Paystack Nigeria: fee = 1.5% + NGN 100 (if amount >= 2500, capped at 2000) + 7.5% VAT on fee.
+      // Customer may bear fee (pays 101.53 for 100 plan) OR merchant bears fee (pays exactly 100).
+      // data.amount = what customer actually paid. Must accept BOTH.
+      // Old code: Math.abs(paid - price) > 1 -> rejected 101.53. That was the bug, NOT time frame.
       const paidAmount=data.amount/100;
-      if(Math.abs(paidAmount - planDef.price)>1){
-        return res.status(400).json({ok:false, error:`Amount mismatch: expected NGN ${planDef.price}, got NGN ${paidAmount}`});
+      const _price = planDef.price;
+      const _baseFee = _price >= 2500 ? Math.min(2000, 0.015*_price + 100) : 0.015*_price;
+      const _feeWithVAT = _baseFee * 1.075;
+      const _maxAllowed = _price + _feeWithVAT + 2; // +2 rounding tolerance
+      const _minAllowed = _price - 1; // allow 1 naira under due to rounding
+      if(paidAmount < _minAllowed || paidAmount > _maxAllowed){
+        return res.status(400).json({ok:false, error:`Amount mismatch: expected NGN ${_price} (allowed ${_minAllowed.toFixed(2)} - ${_maxAllowed.toFixed(2)} incl. Paystack fee), got NGN ${paidAmount}. If you paid the correct plan, contact support with reference ${reference}.`});
       }
+      // Store net info for audit: what customer paid vs plan price
+      const _paystackFeeEstimate = Math.max(0, paidAmount - _price);
       if(data.currency!=='NGN') return res.status(400).json({ok:false, error:'Currency must be NGN'});
       // Email check - must match logged-in user or allow recovery
       const payEmail=(data.customer?.email||data.metadata?.email||'').toLowerCase();
