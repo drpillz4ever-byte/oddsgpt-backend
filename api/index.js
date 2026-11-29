@@ -1,19 +1,28 @@
 // OddsGPT NG — V193 POST-PAYMENT + EXPIRY + UPGRADE SYSTEM — Complete Backend with SAFE auto + AI allowance enforcement
 // Preserves all working routes, enforces subscription rules, AI limits, payment verification
 
+// V200 BUSINESS RULES - Exact spec
+// FREE: 1 shared slip, 1.50-2.00, no AI
+// BANGER: 1 slip/day, max 20 picks, 1.00-100.00, no AI
+// QUICK WIN: 2 slips/day, 1 SAFE 2.00-3.00 + 1 1.00-100.00, max 10/slip, no AI
+// DAILY HUSTLE: 3 slips/day, 1 SAFE 2-3 + 2 1-100, max 15/slip, 1 AI/day
+// TRY AM: 3 slips/day, 1 SAFE + 2, max 20/slip, 2 AI/day
+// SHARP GUY: 5 slips/day, 1 SAFE + 4, max 30/slip, 5 AI/day
+// BABA NLA: 10 slips/day, 1 SAFE + 9, max 50/slip, unlimited AI with abuse protection
+// SAFE: max 7 selections, counts toward daily allowance
 const PLANS = {
-  FREE: { price: 0, days: 1, total: 1, perDay: 1, max: 1, hasSAFE: false, ai: 0, label: "FREE" },
-  BANGER: { price: 100, days: 1, total: 1, perDay: 1, max: 20, hasSAFE: false, ai: 0, label: "BANGER", display: "ONE BANGER BET — BIG ODDS OPPORTUNITY" },
-  QUICK: { price: 200, days: 1, total: 2, perDay: 2, max: 10, hasSAFE: true, ai: 0, label: "QUICK WIN" },
-  "QUICK WIN": { price: 200, days: 1, total: 2, perDay: 2, max: 10, hasSAFE: true, ai: 0, label: "QUICK WIN" },
-  DAILY: { price: 300, days: 1, total: 3, perDay: 3, max: 15, hasSAFE: true, ai: 1, label: "DAILY HUSTLE" },
-  "DAILY HUSTLE": { price: 300, days: 1, total: 3, perDay: 3, max: 15, hasSAFE: true, ai: 1, label: "DAILY HUSTLE" },
-  TRY_AM: { price: 500, days: 3, total: 9, perDay: 3, max: 20, hasSAFE: true, ai: 2, label: "TRY AM" },
-  "TRY AM": { price: 500, days: 3, total: 9, perDay: 3, max: 20, hasSAFE: true, ai: 2, label: "TRY AM" },
-  SHARP: { price: 2000, days: 7, total: 35, perDay: 5, max: 30, hasSAFE: true, ai: 5, label: "SHARP GUY" },
-  "SHARP GUY": { price: 2000, days: 7, total: 35, perDay: 5, max: 30, hasSAFE: true, ai: 5, label: "SHARP GUY" },
-  BABA: { price: 5000, days: 30, total: 300, perDay: 10, max: 50, hasSAFE: true, ai: -1, label: "BABA NLA" },
-  "BABA NLA": { price: 5000, days: 30, total: 300, perDay: 10, max: 50, hasSAFE: true, ai: -1, label: "BABA NLA" },
+  FREE: { price: 0, days: 1, total: 1, perDay: 1, max: 1, maxSafe: 0, hasSAFE: false, ai: 0, label: "FREE", oddsMin: 1.50, oddsMax: 2.00, safeOddsMin: null, safeOddsMax: null },
+  BANGER: { price: 100, days: 1, total: 1, perDay: 1, max: 20, maxSafe: 0, hasSAFE: false, ai: 0, label: "BANGER", oddsMin: 1.00, oddsMax: 100.00, display: "ONE BANGER BET — BIG ODDS OPPORTUNITY" },
+  QUICK: { price: 200, days: 1, total: 2, perDay: 2, max: 10, maxSafe: 7, hasSAFE: true, ai: 0, label: "QUICK WIN", oddsMin: 1.00, oddsMax: 100.00, safeOddsMin: 2.00, safeOddsMax: 3.00 },
+  "QUICK WIN": { price: 200, days: 1, total: 2, perDay: 2, max: 10, maxSafe: 7, hasSAFE: true, ai: 0, label: "QUICK WIN", oddsMin: 1.00, oddsMax: 100.00, safeOddsMin: 2.00, safeOddsMax: 3.00 },
+  DAILY: { price: 300, days: 1, total: 3, perDay: 3, max: 15, maxSafe: 7, hasSAFE: true, ai: 1, label: "DAILY HUSTLE", oddsMin: 1.00, oddsMax: 100.00, safeOddsMin: 2.00, safeOddsMax: 3.00 },
+  "DAILY HUSTLE": { price: 300, days: 1, total: 3, perDay: 3, max: 15, maxSafe: 7, hasSAFE: true, ai: 1, label: "DAILY HUSTLE", oddsMin: 1.00, oddsMax: 100.00, safeOddsMin: 2.00, safeOddsMax: 3.00 },
+  TRY_AM: { price: 500, days: 3, total: 9, perDay: 3, max: 20, maxSafe: 7, hasSAFE: true, ai: 2, label: "TRY AM", oddsMin: 1.00, oddsMax: 100.00, safeOddsMin: 2.00, safeOddsMax: 3.00 },
+  "TRY AM": { price: 500, days: 3, total: 9, perDay: 3, max: 20, maxSafe: 7, hasSAFE: true, ai: 2, label: "TRY AM", oddsMin: 1.00, oddsMax: 100.00, safeOddsMin: 2.00, safeOddsMax: 3.00 },
+  SHARP: { price: 2000, days: 7, total: 35, perDay: 5, max: 30, maxSafe: 7, hasSAFE: true, ai: 5, label: "SHARP GUY", oddsMin: 1.00, oddsMax: 100.00, safeOddsMin: 2.00, safeOddsMax: 3.00 },
+  "SHARP GUY": { price: 2000, days: 7, total: 35, perDay: 5, max: 30, maxSafe: 7, hasSAFE: true, ai: 5, label: "SHARP GUY", oddsMin: 1.00, oddsMax: 100.00, safeOddsMin: 2.00, safeOddsMax: 3.00 },
+  BABA: { price: 5000, days: 30, total: 300, perDay: 10, max: 50, maxSafe: 7, hasSAFE: true, ai: -1, label: "BABA NLA", oddsMin: 1.00, oddsMax: 100.00, safeOddsMin: 2.00, safeOddsMax: 3.00, aiAbuseLimit: 50 },
+  "BABA NLA": { price: 5000, days: 30, total: 300, perDay: 10, max: 50, maxSafe: 7, hasSAFE: true, ai: -1, label: "BABA NLA", oddsMin: 1.00, oddsMax: 100.00, safeOddsMin: 2.00, safeOddsMax: 3.00, aiAbuseLimit: 50 },
 };
 
 function normalizePlanKey(raw){
@@ -920,6 +929,179 @@ Plan: ${planDef.label}
       if(!r.ok && j.error) return res.status(400).json({ok:false, error:j.error_description||'Reset failed'});
       return res.json({ok:true, message:'Password reset link sent to '+email+'. Check inbox + spam.'});
     }catch(e){ return res.status(500).json({ok:false, error:e.message}); }
+  }
+
+
+  
+  // ===== V200 SINGLE AI - SERVER IS SOURCE OF TRUTH =====
+  // Helpers: Lagos date, quota, duplicate protection, rate limiting
+  function lagosDateStr(){
+    try{
+      return new Date().toLocaleDateString('en-CA', {timeZone:'Africa/Lagos'});
+    }catch(e){ return new Date().toISOString().slice(0,10); }
+  }
+  async function getAIUsage(email, dateStr){
+    try{
+      const rows = await supaGet(`ai_usage?email=eq.${encodeURIComponent(email)}&date=eq.${dateStr}&select=*&limit=1`);
+      return rows && rows.length ? rows[0] : null;
+    }catch(e){ return null; }
+  }
+  async function incrementAIUsage(email, dateStr, planLabel, requestId){
+    // Duplicate protection: if requestId already counted, do NOT count again
+    // We store requestId in ai_requests table if exists, else check ai_usage history
+    try{
+      const existing = await supaGet(`ai_requests?request_id=eq.${encodeURIComponent(requestId)}&select=*&limit=1`);
+      if(existing && existing.length) return {duplicate:true, usage: await getAIUsage(email, dateStr)};
+    }catch(e){}
+    // Increment ai_usage
+    const cur = await getAIUsage(email, dateStr);
+    if(cur){
+      await supaPatch(`ai_usage?email=eq.${encodeURIComponent(email)}&date=eq.${dateStr}`, {count: (cur.count||0)+1, plan: planLabel});
+    } else {
+      await supaPost('ai_usage', {email, date: dateStr, count: 1, plan: planLabel});
+    }
+    // Record requestId for duplicate protection
+    try{ await supaPost('ai_requests', {email, date: dateStr, request_id: requestId, plan: planLabel}); }catch(e){}
+    return {duplicate:false, usage: await getAIUsage(email, dateStr)};
+  }
+
+  // GET AI ALLOWANCE - frontend calls this to show remaining, but enforcement is in ai-ask
+  if(endpoint==='ai-allowance'){
+    const user=await getUser(req);
+    if(!user) return res.status(401).json({ok:false, error:'Login first to check AI allowance'});
+    // Determine active subscription - FREE if none/expired
+    const sub = await getActiveSubscription(user.email);
+    const planLabel = sub ? normalizePlanKey(sub.plan) : 'FREE';
+    const planDef = PLANS[planLabel] || PLANS['FREE'];
+    const dateStr = lagosDateStr();
+    const usage = await getAIUsage(user.email, dateStr);
+    const used = usage ? (usage.count||0) : 0;
+    if(planDef.ai===0){
+      return res.json({ok:true, plan: planDef.label, allowed:false, used, remaining:0, limit:0, unlimited:false, message:'AI Chat is available from DAILY HUSTLE and above. Upgrade your subscription to access match research, custom slips and AI assistance.'});
+    }
+    if(planDef.ai===-1){
+      // BABA NLA unlimited with abuse protection 50/day
+      const abuseLimit = planDef.aiAbuseLimit || 50;
+      return res.json({ok:true, plan: planDef.label, allowed:true, used, remaining: Math.max(0, abuseLimit-used), limit: abuseLimit, unlimited:true, message:'Unlimited AI (abuse protection: '+abuseLimit+'/day)'});
+    }
+    const limit = planDef.ai;
+    return res.json({ok:true, plan: planDef.label, allowed: used < limit, used, remaining: Math.max(0, limit-used), limit, unlimited:false, message: used>=limit ? 'Daily AI limit reached. Resets midnight Africa/Lagos.' : 'AI access active'});
+  }
+
+  // POST AI ASK - Main single AI endpoint, counts every qualifying request
+  if(endpoint==='ai-ask'){
+    const user=await getUser(req);
+    if(!user) return res.status(401).json({ok:false, error:'Login first'});
+    const b=body||{};
+    const type=(b.type||'match-analysis').toString();
+    const prompt=(b.prompt||'').toString().trim();
+    const requestId=(b.requestId||'').toString().trim() || ('ai-'+Date.now()+'-'+Math.random().toString(36).slice(2,8));
+    if(!prompt || prompt.length<3) return res.status(400).json({ok:false, error:'Enter your request first'});
+    if(prompt.length>4000) return res.status(400).json({ok:false, error:'Request too long (max 4000 chars)'});
+    if(!['match-analysis','alternative-market','edit-slip','custom-slip'].includes(type)) return res.status(400).json({ok:false, error:'Invalid AI type'});
+    // Rate limiting: max 1 request per 3 seconds per user (prevent double-click burst)
+    const rateKey = 'ai-rate-'+user.email;
+    const nowMs = Date.now();
+    if(global.__aiRate && global.__aiRate[rateKey] && nowMs - global.__aiRate[rateKey] < 3000){
+      // Allow if same requestId (retry) else block
+      const prevReq = global.__aiRate[rateKey+'-req'];
+      if(prevReq !== requestId){
+        return res.status(429).json({ok:false, error:'Please wait 3 seconds between AI requests. Do not double-tap Send.'});
+      }
+    }
+    if(!global.__aiRate) global.__aiRate={};
+    global.__aiRate[rateKey]=nowMs; global.__aiRate[rateKey+'-req']=requestId;
+
+    // Subscription entitlement - server source of truth, never trust frontend
+    const sub = await getActiveSubscription(user.email);
+    if(!sub) return res.status(403).json({ok:false, error:'AI Chat is available from DAILY HUSTLE and above. Upgrade your subscription to access match research, custom slips and AI assistance.', code:'AI_LOCKED_FREE'});
+    const planLabel = normalizePlanKey(sub.plan);
+    const planDef = PLANS[planLabel] || PLANS['FREE'];
+    if(planDef.ai===0){
+      return res.status(403).json({ok:false, error:'AI Chat is available from DAILY HUSTLE and above. Upgrade your subscription to access match research, custom slips and AI assistance. Your plan: '+planDef.label, code:'AI_LOCKED_PLAN'});
+    }
+    const dateStr = lagosDateStr();
+    const usage = await getAIUsage(user.email, dateStr);
+    const used = usage ? (usage.count||0) : 0;
+    // Duplicate check first - if duplicate requestId, return cached? For now, do not count again, but still return a response without counting
+    let isDuplicate=false;
+    try{
+      const dup = await supaGet(`ai_requests?request_id=eq.${encodeURIComponent(requestId)}&select=*&limit=1`);
+      if(dup && dup.length) isDuplicate=true;
+    }catch(e){}
+    // Quota enforcement
+    if(!isDuplicate){
+      if(planDef.ai!==-1 && used >= planDef.ai){
+        return res.status(403).json({ok:false, error:'Daily AI limit reached for '+planDef.label+' ('+used+'/'+planDef.ai+'). Resets midnight Africa/Lagos. Upgrade to SHARP GUY or BABA NLA for more.', code:'AI_QUOTA_EXCEEDED', used, limit: planDef.ai});
+      }
+      if(planDef.ai===-1){
+        const abuseLimit = planDef.aiAbuseLimit || 50;
+        if(used >= abuseLimit){
+          return res.status(403).json({ok:false, error:'Abuse protection: '+abuseLimit+' AI requests/day reached for BABA NLA. Resets midnight Africa/Lagos.', code:'AI_ABUSE_LIMIT'});
+        }
+      }
+    }
+
+    // Build AI prompt with business rules - AI must respect plan limits, never invent odds
+    const systemRules = `You are OddsGPT AI, a sports analysis assistant. Rules: Use only real fixtures and verified odds from API-Football / basketball API data provided. Never invent fixtures, odds, injuries, statistics, standings or results. If data unavailable, say so. Never claim guaranteed wins or profit. Respect plan: ${planDef.label} - Max ${planDef.max} selections per slip, combined odds ${planDef.oddsMin}-${planDef.oddsMax}, SAFE slip max 7 selections targeting ${planDef.safeOddsMin||'N/A'}-${planDef.safeOddsMax||'N/A'}. SAFE counts toward daily slip allowance. AI must never bypass these. For EDIT SLIP, recalculate combined odds accurately (multiply decimal odds). For CUSTOM SLIP, respect selection and odds limits. For ALTERNATIVE MARKETS, use actual available market info, never invent bookmaker odds. For MATCH ANALYSIS, review form, home/away, standings, H2H, injuries/news if available, explain markets and risks.`;
+
+    let userPrompt = '';
+    if(type==='match-analysis') userPrompt = 'MATCH ANALYSIS: '+prompt;
+    if(type==='alternative-market') userPrompt = 'ALTERNATIVE MARKETS: '+prompt+' - Suggest alternative markets, explain why they fit, use actual available market info, never invent odds.';
+    if(type==='edit-slip') userPrompt = 'EDIT MY SLIP: '+prompt+' - Explain weaknesses, suggest replacements from real fixtures/odds, allow removal/replacement, recalculate combined odds accurately.';
+    if(type==='custom-slip') userPrompt = 'BUILD CUSTOM SLIP: '+prompt+' - Respect plan '+planDef.label+' limits: max '+planDef.max+' selections, combined '+planDef.oddsMin+'-'+planDef.oddsMax+'. Use genuine fixtures and verified odds.';
+
+    // Call Gemini (main) then Groq (cross-check) - if keys missing, return honest error, never mock
+    let aiResponse = '';
+    let sources = [];
+    try{
+      if(process.env.GEMINI_API_KEY){
+        const geminiRes = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key='+process.env.GEMINI_API_KEY, {
+          method:'POST', headers:{'Content-Type':'application/json'},
+          body: JSON.stringify({contents:[{parts:[{text: systemRules+'\n\nUser request: '+userPrompt}]}]})
+        });
+        const gj = await geminiRes.json();
+        const geminiText = gj.candidates?.[0]?.content?.parts?.[0]?.text || '';
+        if(geminiText) aiResponse = geminiText;
+        sources.push('Gemini');
+      }
+      // Groq cross-check: if Gemini failed or to add second opinion, try Groq
+      if(!aiResponse && process.env.GROQ_API_KEY){
+        const groqRes = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+          method:'POST', headers:{'Content-Type':'application/json','Authorization':'Bearer '+process.env.GROQ_API_KEY},
+          body: JSON.stringify({model:'llama-3.1-8b-instant', messages:[{role:'system', content: systemRules},{role:'user', content: userPrompt}], temperature:0.3, max_tokens:1200})
+        });
+        const gq = await groqRes.json();
+        const groqText = gq.choices?.[0]?.message?.content || '';
+        if(groqText) aiResponse = groqText;
+        sources.push('Groq');
+      }
+      // If Gemini succeeded, optionally cross-check with Groq for custom slip / match analysis - keep simple: if both keys exist, append Groq note
+      if(aiResponse && process.env.GROQ_API_KEY && type!=='edit-slip'){
+        try{
+          const groqRes2 = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+            method:'POST', headers:{'Content-Type':'application/json','Authorization':'Bearer '+process.env.GROQ_API_KEY},
+            body: JSON.stringify({model:'llama-3.1-8b-instant', messages:[{role:'system', content:'You are a second analyst. Cross-check the first analysis for invented odds or fixtures. If you find invented data, warn. Keep to 3 lines.'},{role:'user', content: 'Cross-check: '+aiResponse.slice(0,2000)}], temperature:0.2, max_tokens:300})
+          });
+          const gq2 = await groqRes2.json();
+          const check = gq2.choices?.[0]?.message?.content || '';
+          if(check) aiResponse += '\n\n---\nSecond analysis (Groq cross-check): '+check;
+          sources.push('Groq cross-check');
+        }catch(e){}
+      }
+    }catch(e){
+      return res.status(500).json({ok:false, error:'AI service error: '+e.message+'. Try again. If keys missing, add GEMINI_API_KEY / GROQ_API_KEY in Vercel.'});
+    }
+    if(!aiResponse){
+      return res.status(500).json({ok:false, error:'AI service unavailable - Gemini and Groq keys not configured. Add GEMINI_API_KEY and GROQ_API_KEY in Vercel Environment Variables. No mock response returned.'});
+    }
+    // Count only after successful AI response, and only if not duplicate
+    if(!isDuplicate){
+      await incrementAIUsage(user.email, dateStr, planDef.label, requestId);
+    }
+    const newUsage = await getAIUsage(user.email, dateStr);
+    const newUsed = newUsage ? (newUsage.count||0) : used;
+    return res.json({ok:true, response: aiResponse, answer: aiResponse, type, plan: planDef.label, used: newUsed, remaining: planDef.ai===-1 ? Math.max(0,(planDef.aiAbuseLimit||50)-newUsed) : Math.max(0, planDef.ai-newUsed), limit: planDef.ai===-1 ? (planDef.aiAbuseLimit||50) : planDef.ai, unlimited: planDef.ai===-1, sources, duplicate: isDuplicate});
   }
 
 
