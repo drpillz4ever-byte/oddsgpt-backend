@@ -1551,29 +1551,3 @@ Plan: ${planDef.label}
 
   return res.status(404).json({ok:false, error:'Endpoint not found: '+endpoint});
 }
-    const user=await getUser(req);
-    if(!user||!isAdminUser(user)) return res.status(403).json({ok:false, error:'Admin only'});
-    if(endpoint==='admin-stats'){
-      const payments=await supaGet(`payments?select=*&order=created_at.desc&limit=20`);
-      const subs=await supaGet(`subscriptions?select=*&order=created_at.desc&limit=20`);
-      const daily=await supaGet(`daily_slips?select=*&order=date.desc&limit=5`);
-      return res.json({ok:true, payments, subscriptions:subs, dailySlips:daily});
-    }
-    if(endpoint==='admin-publish-free'){
-      const today=watToday();
-      const games=body.games||body.slip||[];
-      const combined=body.combined||calculateCombinedOdds(games);
-      if(combined<1.5||combined>2.0) return res.status(400).json({ok:false, error:'FREE slip combined odds must be 1.50-2.00'});
-      if(games.length>1) return res.status(400).json({ok:false, error:'FREE slip max 1 selection per current rule'});
-      const existing=await supaGet(`daily_slips?date=eq.${today}&select=*&limit=1`);
-      if(existing&&existing.length){
-        await supaPatch(`daily_slips?date=eq.${today}`,{games, combined, bookmaker:body.bookmaker||'SportyBet', selected_at:new Date().toISOString()});
-      } else {
-        await supaPost(`daily_slips`,{date:today, games, combined, bookmaker:body.bookmaker||'SportyBet', selected_at:new Date().toISOString()});
-      }
-      return res.json({ok:true, date:today});
-    }
-  }
-
-  return res.status(404).json({ok:false, error:'Endpoint not found: '+endpoint});
-}
