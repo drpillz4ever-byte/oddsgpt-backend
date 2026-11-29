@@ -270,12 +270,14 @@ async function fetchPoolForDate(dateStr){
   // Read the scheduled collector cache before making any provider request.
   const cached=await supaGet(`fixture_cache?date=eq.${dateStr}&sport=eq.football&select=fixture&order=collected_at.asc`);
   if(Array.isArray(cached)&&cached.length){
-    return cached.map(row=>row.fixture||{}).filter(f=>f.provider_fixture_id&&f.home&&f.away).map(f=>({
-      id:f.provider_fixture_id, provider:f.provider, sport:'football',
-      home:f.home, away:f.away, league:f.league||'', time:f.kickoff||'',
-      status:f.status||'NS', odds:null, markets:[], league_id:f.league_id,
-      home_id:f.home_id, away_id:f.away_id, country:f.country||''
-    })).filter(isFixtureValid);
+    return cached.flatMap(row=>{
+      const f=row.fixture||{};
+      if(!f.provider_fixture_id||!f.home||!f.away) return [];
+      const base={id:f.provider_fixture_id,provider:f.provider,sport:'football',home:f.home,away:f.away,league:f.league||'',time:f.kickoff||'',status:f.status||'NS',league_id:f.league_id,home_id:f.home_id,away_id:f.away_id,country:f.country||''};
+      const markets=Array.isArray(f.markets)?f.markets:[];
+      if(!markets.length) return [{...base,odds:null,markets:[]}];
+      return markets.map(m=>({...base,...m,id:f.provider_fixture_id,markets:[m]}));
+    }).filter(isFixtureValid);
   }
   // Fallback only when no cached football fixtures exist.
   if(!process.env.API_FOOTBALL_KEY) return [];
@@ -1328,12 +1330,10 @@ Plan: ${planDef.label}
         for(const row of basketballRows){
           const f=row.fixture||{};
           if(!f.provider_fixture_id||!f.home||!f.away) continue;
-          poolRows.push({
-            ...f,id:f.provider_fixture_id,sport:'basketball',
-            home:f.home,away:f.away,league:f.league||'',
-            time:f.kickoff||'',status:f.status||'NS',
-            odds:null,markets:[]
-          });
+          const base={...f,id:f.provider_fixture_id,sport:'basketball',home:f.home,away:f.away,league:f.league||'',time:f.kickoff||'',status:f.status||'NS'};
+          const markets=Array.isArray(f.markets)?f.markets:[];
+          if(markets.length) poolRows.push(...markets.map(m=>({...base,...m,id:f.provider_fixture_id,markets:[m]})));
+          else poolRows.push({...base,odds:null,markets:[]});
         }
       }
       if(poolRows.length>=120) break;
