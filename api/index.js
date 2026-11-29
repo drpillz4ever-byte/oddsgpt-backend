@@ -568,9 +568,11 @@ export default async function handler(req, res){
   if(endpoint==='warmup'){ return res.json({ok:true, date:watToday()}); }
 
   if(endpoint==='cached-fixtures'){
-    const sport=String((req.query&&req.query.sport)||'football').toLowerCase();
+    const requestUrl=new URL(req.url||'/', 'https://oddsgpt.internal');
+    const query=req.query||Object.fromEntries(requestUrl.searchParams.entries());
+    const sport=String(query.sport||'football').toLowerCase();
     if(!['football','basketball'].includes(sport)) return res.status(400).json({ok:false,error:'sport must be football or basketball'});
-    const date=String((req.query&&req.query.date)||watToday());
+    const date=String(query.date||watToday());
     if(!/^\\d{4}-\\d{2}-\\d{2}$/.test(date)) return res.status(400).json({ok:false,error:'date must be YYYY-MM-DD'});
     const cached=await supaGetDetailed(`fixture_cache?date=eq.${date}&sport=eq.${sport}&select=fixture,provider_fixture_id,provider,collected_at&order=collected_at.desc`);
     if(!cached.ok) return res.status(500).json({ok:false,error:'Could not read cached fixtures',details:cached.error});
