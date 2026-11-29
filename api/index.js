@@ -50,6 +50,24 @@ function watToday(){
     return now.toISOString().slice(0,10);
   }
 }
+// OddsGPT V201 business-day boundary: 11:10 AM Africa/Lagos.
+// Daily entitlements and quota records use this key; fixture dates remain calendar dates.
+function watBusinessDay(now=new Date()){
+  const local = new Date(now.getTime() + 60*60*1000); // Lagos is UTC+1, no DST
+  const hour=local.getUTCHours(), minute=local.getUTCMinutes();
+  const beforeBoundary = hour < 11 || (hour === 11 && minute < 10);
+  const shifted = new Date(local.getTime() - (beforeBoundary ? 24*60*60*1000 : 0));
+  const y=shifted.getUTCFullYear();
+  const m=String(shifted.getUTCMonth()+1).padStart(2,'0');
+  const d=String(shifted.getUTCDate()).padStart(2,'0');
+  return `${y}-${m}-${d}`;
+}
+function watBusinessResetAt(now=new Date()){
+  const key=watBusinessDay(now);
+  const [y,m,d]=key.split('-').map(Number);
+  return new Date(Date.UTC(y,m-1,d,10,10,0)); // 11:10 WAT = 10:10 UTC
+}
+
 function watDatePlus(offset){
   try{
     const base = new Date(watToday()+'T00:00:00+01:00');
@@ -269,7 +287,7 @@ function generateBangerSlip(candidates){
 // Subscription helpers
 async function getActiveSubscription(email){
   if(!email) return null;
-  const today=watToday();
+  const today=watBusinessDay();
   const subs=await supaGet(`subscriptions?email=eq.${encodeURIComponent(email)}&status=eq.active&order=created_at.desc&limit=5`);
   if(!subs||!subs.length) return null;
   for(const sub of subs){
@@ -293,7 +311,7 @@ async function getActiveSubscription(email){
   return null;
 }
 async function getAIUsage(email){
-  const today=watToday();
+  const today=watBusinessDay();
   const rows=await supaGet(`ai_usage?email=eq.${email}&date=eq.${today}&select=*&limit=1`);
   if(!rows||!rows.length) return {email, date:today, count:0, last_hash:''};
   return rows[0];
@@ -493,18 +511,18 @@ export default async function handler(req, res){
   }
   if(endpoint==='warmup'){ return res.json({ok:true, date:watToday()}); }
 
-  // FREE SLIP - login required, shared, 1.50-2.00, one per day 10AM WAT
+  // FREE SLIP - login required, shared, 1.50-2.00, one per daily cycle, published 11:10 AM WAT
   if(endpoint==='free-slip'){
     const user=await getUser(req);
     if(!user) return res.status(401).json({ok:false, error:'Login required to view FREE slip', code:'LOGIN_REQUIRED'});
-    const today=watToday();
+    const today=watBusinessDay();
     const detailed=await supaGetDetailed(`daily_slips?date=eq.${today}&select=*&limit=1`);
     if(!detailed.ok){
       return res.status(500).json({ok:false, error:'Database error loading FREE slip', code:'FREE_SLIP_DATABASE_ERROR', details:detailed.error});
     }
     const rows=detailed.data;
     if(!rows||!rows.length){
-      return res.json({ok:true, date:today, hasSlip:false, message:'No FREE slip published yet. Admin will publish at 10:00 AM WAT.'});
+      return res.json({ok:true, date:today, hasSlip:false, message:'No FREE slip published yet. Daily publication is scheduled for 11:10 AM WAT.'});
     }
     const slip=rows[0];
     const games=parseDailySlipGames(slip.games);
@@ -535,7 +553,7 @@ export default async function handler(req, res){
     const planDef=PLANS[planKey]||PLANS.FREE;
     let safeSlip=null;
     if(planDef.hasSAFE){
-      const today=watToday();
+      const today=watBusinessDay();
       const existing=await supaGet(`user_slips?email=eq.${user.email}&date=eq.${today}&slip_type=eq.SAFE&select=*&limit=1`);
       if(existing&&existing.length){
         safeSlip=existing[0];
@@ -574,7 +592,7 @@ export default async function handler(req, res){
   if(endpoint==='my-safe-slip'){
     const user=await getUser(req);
     if(!user) return res.status(401).json({ok:false, error:'Login required'});
-    const today=watToday();
+    const today=watBusinessDay();
     const existing=await supaGet(`user_slips?email=eq.${user.email}&date=eq.${today}&slip_type=eq.SAFE&select=*&limit=1`);
     if(existing&&existing.length) return res.json({ok:true, slip:existing[0]});
     return res.json({ok:false, message:'No SAFE slip for today'});
@@ -621,7 +639,7 @@ export default async function handler(req, res){
 
     if(planDef.ai!==-1){
       if((aiUsage.count||0) >= planDef.ai){
-        return res.status(429).json({ok:false, error:`Daily AI limit reached for ${planDef.label}. You have used ${aiUsage.count}/${planDef.ai} requests today. Resets at midnight Africa/Lagos.`, code:'AI_DAILY_LIMIT', usage:{used:aiUsage.count, limit:planDef.ai, remaining:0, plan:planDef.label}});
+        return res.status(429).json({ok:false, error:`Daily AI limit reached for ${planDef.label}. You have used ${aiUsage.count}/${planDef.ai} requests today. Resets at 11:10 AM Africa/Lagos.`, code:'AI_DAILY_LIMIT', usage:{used:aiUsage.count, limit:planDef.ai, remaining:0, plan:planDef.label}});
       }
     } else {
       // BABA NLA abuse protection: max 50 per day, 10 per minute via simple check
@@ -984,13 +1002,7 @@ Plan: ${planDef.label}
   
   // ===== V200 SINGLE AI - SERVER IS SOURCE OF TRUTH =====
   // Helpers: Lagos date, quota, duplicate protection, rate limiting
-  function lagosDateStr(){
-    try{
-      const parts=new Intl.DateTimeFormat('en-CA',{year:'numeric',month:'2-digit',day:'2-digit',timeZone:'Africa/Lagos'}).formatToParts(new Date());
-      const get=t=>parts.find(x=>x.type===t).value;
-      return get('year')+'-'+get('month')+'-'+get('day');
-    }catch(e){ return new Date().toISOString().slice(0,10); }
-  }
+  function lagosDateStr(){ return watBusinessDay(); }
   async function getAIUsage(email, dateStr){
     try{
       const rows = await supaGet(`ai_usage?email=eq.${encodeURIComponent(email)}&date=eq.${dateStr}&select=*&limit=1`);
@@ -1033,10 +1045,10 @@ Plan: ${planDef.label}
     if(planDef.ai===-1){
       // BABA NLA unlimited with abuse protection 50/day
       const abuseLimit = planDef.aiAbuseLimit || 50;
-      return res.json({ok:true, plan: planDef.label, allowed:used<abuseLimit, used, remaining: Math.max(0, abuseLimit-used), limit: abuseLimit, unlimited:true, message:used>=abuseLimit?'Daily abuse-protection limit reached. Resets midnight Africa/Lagos.':'Unlimited AI (reasonable abuse protection: '+abuseLimit+'/day)'});
+      return res.json({ok:true, plan: planDef.label, allowed:used<abuseLimit, used, remaining: Math.max(0, abuseLimit-used), limit: abuseLimit, unlimited:true, message:used>=abuseLimit?'Daily abuse-protection limit reached. Resets at 11:10 AM Africa/Lagos.':'Unlimited AI (reasonable abuse protection: '+abuseLimit+'/day)'});
     }
     const limit = planDef.ai;
-    return res.json({ok:true, plan: planDef.label, allowed: used < limit, used, remaining: Math.max(0, limit-used), limit, unlimited:false, message: used>=limit ? 'Daily AI limit reached. Resets midnight Africa/Lagos.' : 'AI access active'});
+    return res.json({ok:true, plan: planDef.label, allowed: used < limit, used, remaining: Math.max(0, limit-used), limit, unlimited:false, message: used>=limit ? 'Daily AI limit reached. Resets at 11:10 AM Africa/Lagos.' : 'AI access active'});
   }
 
   // POST AI ASK - Main single AI endpoint, counts every qualifying request
@@ -1087,7 +1099,7 @@ Plan: ${planDef.label}
       if(reservation && reservation.duplicate){
         return res.status(409).json({ok:false,error:'This request has already been submitted. Please send a new request if you need another answer.',code:'AI_DUPLICATE_REQUEST',used:reservation.used||0,limit:quotaLimit});
       }
-      return res.status(429).json({ok:false,error:'Daily AI limit reached for '+planDef.label+'. Used '+(reservation?.used||0)+'/'+quotaLimit+'. Resets at midnight Africa/Lagos.',code:'AI_QUOTA_EXCEEDED',used:reservation?.used||0,limit:quotaLimit});
+      return res.status(429).json({ok:false,error:'Daily AI limit reached for '+planDef.label+'. Used '+(reservation?.used||0)+'/'+quotaLimit+'. Resets at 11:10 AM Africa/Lagos.',code:'AI_QUOTA_EXCEEDED',used:reservation?.used||0,limit:quotaLimit});
     }
 
     // Build AI prompt with business rules - AI must respect plan limits, never invent odds
@@ -1482,14 +1494,14 @@ Plan: ${planDef.label}
       if(!pay.ok) return res.status(500).json({ok:false,error:'Could not record manual grant: '+pay.error});
       const old=await supaGet(`subscriptions?email=eq.${encodeURIComponent(email)}&status=eq.active&select=*&limit=10`);
       for(const sub of (old||[])) await supaPatch(`subscriptions?id=eq.${sub.id}`,{status:'expired',expired_by_admin:admin.email,admin_expiry_reason:'Replaced by manual admin grant'});
-      const sub=await supaFetch('subscriptions',{method:'POST',body:{email,user_id:authUser.id,plan:def.label,amount:0,reference,payment_id:paymentId,transaction_id:reference,slips_left:def.total,daily_slips_left:def.perDay,total_slips:def.total,slips_used:0,per_day:def.perDay,expires_at:expires.toISOString(),status:'active',created_at:now.toISOString(),last_daily_reset:watToday(),manual_grant:true,admin_email:admin.email,admin_reason:reason}});
+      const sub=await supaFetch('subscriptions',{method:'POST',body:{email,user_id:authUser.id,plan:def.label,amount:0,reference,payment_id:paymentId,transaction_id:reference,slips_left:def.total,daily_slips_left:def.perDay,total_slips:def.total,slips_used:0,per_day:def.perDay,expires_at:expires.toISOString(),status:'active',created_at:now.toISOString(),last_daily_reset:watBusinessDay(),manual_grant:true,admin_email:admin.email,admin_reason:reason}});
       if(!sub.ok) return res.status(500).json({ok:false,error:'Payment audit record saved, but subscription activation failed. Contact support; do not grant again yet.'});
       await audit('manual_subscription_grant','user',authUser.id,{email,plan:def.label,paymentId,reference,reason,expires_at:expires.toISOString()});
       return res.json({ok:true,email,plan:def.label,paymentId,reference,expiresAt:expires.toISOString(),message:'Manual access grant recorded and activated.'});
     }
     if(endpoint==='admin-generate'){
       if(method!=='POST') return res.status(405).json({ok:false,error:'POST required'});
-      const today=watToday();
+      const today=watBusinessDay();
       const pool=await fetchPoolForDate(today);
       const candidates=(pool||[]).filter(isFixtureValid).filter(g=>{
         const odd=Number(g.odd||g.odds);
@@ -1529,7 +1541,7 @@ Plan: ${planDef.label}
       return res.json({ok:true,checks:{supabase:!!process.env.SUPABASE_URL&&!!process.env.SUPABASE_SERVICE_ROLE_KEY,supabaseDatabase:db.ok,paystack:!!process.env.PAYSTACK_SECRET_KEY,football:!!process.env.API_FOOTBALL_KEY,basketball:!!process.env.API_BASKETBALL_KEY,gemini:!!process.env.GEMINI_API_KEY,groq:!!process.env.GROQ_API_KEY},environment:{node:process.version,timezone:'Africa/Lagos',adminEmail:admin.email},checkedAt:new Date().toISOString(),databaseError:db.ok?null:db.error});
     }
     if(endpoint==='admin-publish-free'){
-      const today=watToday();
+      const today=watBusinessDay();
       const games=body.games||body.slip||[];
       const combined=Number(body.combined||calculateCombinedOdds(games));
       if(!Array.isArray(games)||games.length!==1) return res.status(400).json({ok:false,error:'FREE slip requires exactly one selection'});
