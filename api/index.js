@@ -215,6 +215,31 @@ function normalizeBasketballFixture(g){
     odds:null, markets:[]
   };
 }
+function flattenProviderOdds(entries, sport, collectedAt){
+  const out=[];
+  for(const entry of (entries||[])){
+    const fixtureId=String(sport==='football'?(entry.fixture?.id??''):(entry.game?.id??''));
+    if(!fixtureId) continue;
+    for(const bookmaker of (entry.bookmakers||[])){
+      for(const bet of (bookmaker.bets||[])){
+        for(const value of (bet.values||[])){
+          const odd=Number(value.odd);
+          if(!Number.isFinite(odd)||odd<=1||value.suspended===true) continue;
+          const market=[bet.name,value.value,value.handicap].filter(Boolean).join(' — ');
+          if(!market) continue;
+          out.push({
+            id:fixtureId,odd,market,bookmaker:bookmaker.name||String(bookmaker.id||'Unknown'),
+            odds_source:sport==='football'?'API-Football':'API-Sports Basketball',
+            odds_updated_at:entry.update||entry.updated_at||collectedAt,
+            bookmaker_id:bookmaker.id??null,bet_id:bet.id??null,
+            market_value:value.value??null,line:value.handicap??null
+          });
+        }
+      }
+    }
+  }
+  return out;
+}
 async function fetchProviderFixtures(url, key, header){
   const r=await fetch(url,{method:'GET',headers:{[header]:key}});
   const raw=await r.text();
@@ -615,7 +640,40 @@ export default async function handler(req, res){
             : await fetchProviderFixtures('https://v1.basketball.api-sports.io/games?date='+encodeURIComponent(date)+'&timezone=Africa%2FLagos',key,'x-apisports-key');
           const normalized=fixtures.map(sport==='football'?normalizeFootballFixture:normalizeBasketballFixture)
             .filter(x=>x.provider_fixture_id&&x.home&&x.away);
-          const rows=normalized.map(f=>({date,sport,provider:f.provider,provider_fixture_id:f.provider_fixture_id,fixture:f,collected_at:new Date().toISOString()}));
+          const collectedAt=new Date().toISOString();
+          const oddsByFixture=new Map();
+          if(sport==='football'){
+            // API-Football supports odds lookup by date, paginated at 10 entries per page.
+            for(let page=1;page<=20;page++){
+              const oddsEntries=await fetchProviderFixtures('https://v3.football.api-sports.io/odds?date='+encodeURIComponent(date)+'&timezone=Africa%2FLagos&page='+page,key,'x-apisports-key');
+              for(const item of flattenProviderOdds(oddsEntries,'football',collectedAt)){
+                if(!oddsByFixture.has(item.id)) oddsByFixture.set(item.id,[]);
+                oddsByFixture.get(item.id).push(item);
+              }
+              if(oddsEntries.length<10) break;
+            }
+          } else {
+            // Basketball odds are queried by league + season to avoid one request per game.
+            const leagueSeasons=[...new Map(normalized.filter(f=>f.league_id&&f.season).map(f=>[String(f.league_id)+'|'+String(f.season),{league:f.league_id,season:f.season}])).values()];
+            for(const ls of leagueSeasons){
+              const oddsEntries=await fetchProviderFixtures('https://v1.basketball.api-sports.io/odds?league='+encodeURIComponent(ls.league)+'&season='+encodeURIComponent(ls.season),key,'x-apisports-key');
+              for(const item of flattenProviderOdds(oddsEntries,'basketball',collectedAt)){
+                if(!oddsByFixture.has(item.id)) oddsByFixture.set(item.id,[]);
+                oddsByFixture.get(item.id).push(item);
+              }
+            }
+          }
+          for(const fixture of normalized){
+            const markets=oddsByFixture.get(String(fixture.provider_fixture_id))||[];
+            fixture.markets=markets;
+            fixture.odds=markets.length?markets[0].odd:null;
+            if(markets.length){
+              fixture.odd=markets[0].odd; fixture.market=markets[0].market;
+              fixture.bookmaker=markets[0].bookmaker; fixture.odds_source=markets[0].odds_source;
+              fixture.odds_updated_at=markets[0].odds_updated_at;
+            }
+          }
+          const rows=normalized.map(f=>({date,sport,provider:f.provider,provider_fixture_id:f.provider_fixture_id,fixture:f,collected_at:collectedAt}));
           let saved=0;
           if(rows.length){
             const write=await supaFetch('fixture_cache?on_conflict=date,sport,provider,provider_fixture_id',{
