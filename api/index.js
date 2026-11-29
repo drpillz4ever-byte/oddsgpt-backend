@@ -1,4 +1,3 @@
-
 // OddsGPT Backend V171 - REAL games + REAL prediction - Deploy as api/index.js in oddsgpt-backend repo
 // Env in Vercel: SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY, PAYSTACK_SECRET_KEY, PAYSTACK_PUBLIC_KEY, API_FOOTBALL_KEY, API_BASKETBALL_KEY, ADMIN_EMAILS
 const PLANS = {
@@ -303,7 +302,7 @@ module.exports = async (req,res)=>{
   try{
     if(endpoint==='status'){return res.json({ok:true,footballKey:!!process.env.API_FOOTBALL_KEY,basketballKey:!!process.env.API_BASKETBALL_KEY,aiKey:!!(process.env.GEMINI_API_KEY||process.env.GROQ_API_KEY),paystackKey:!!process.env.PAYSTACK_SECRET_KEY});}
     if(endpoint==='pool-status'){const t2=watToday();const c=await supaGet('daily_slips?date=eq.'+t2+'&select=*&limit=1');return res.json({ok:true,date:t2,hasSlip:!!(c&&c.length&&c[0].games),games:(c&&c[0].games)?(typeof c[0].games==='string'?JSON.parse(c[0].games).length:c[0].games.length):0,combined:c&&c[0].combined});}
-    if(endpoint==='ask-ai'){ const _u=await getUser(req); if(!_u) return res.status(401).json({ok:false,message:'Login first to use Ask AI.'}); const _sub=await getActiveSubscription(_u.email); if(!_sub) return res.status(403).json({ok:false,message:'Ask AI na for paid users. Subscribe to use am. FREE slip dey on top.'}); const body=req.body||{}; try{ const parsed=typeof body==='string'?JSON.parse(body):body; const r=await handleAskAI(parsed); if(r.ok && _sub && _sub.slips_left!=null){ try{ await supaPatch('subscriptions?id=eq.'+_sub.id,{slips_left:Math.max(0,_sub.slips_left-1)}); }catch(e){} } return res.json(r); }catch(e){ return res.json({ok:false,message:'Ask AI unavailable. Try again.'}); } }
+    if(endpoint==='ask-ai'){ const _u=await getUser(req); if(!_u) return res.status(401).json({ok:false,message:'Login first to use Ask AI - logout/login again if you just paid.'}); const _sub=await getActiveSubscription(_u.email); if(!_sub) return res.status(403).json({ok:false,message:'Ask AI na for paid users. BANGER gets 1 slip auto - your slip dey for Paid Slip Box. If you pay BANGER, logout/login again.'}); const body=req.body||{}; try{ const parsed=typeof body==='string'?JSON.parse(body):body; const r=await handleAskAI(parsed); if(r.ok && _sub && _sub.slips_left!=null){ try{ await supaPatch('subscriptions?id=eq.'+_sub.id,{slips_left:Math.max(0,_sub.slips_left-1)}); }catch(e){} } return res.json(r); }catch(e){ return res.json({ok:false,message:'Ask AI unavailable. Try again.'}); } }
     if(endpoint==='generate-now'){ const _au=await getUser(req); if(!_au||!isAdminUser(_au)) return res.status(403).json({ok:false,error:'Admin only. FREE game is selected by cron at 10:00 AM WAT.'}); res.setHeader('Cache-Control','no-store'); __memCache={date:'',games:null,combined:'-',at:0}; const r=await fetchRealFreeGames(true); const _vv = r && r.games ? v181ValidateFreeGame(r.games) : null; if(!_vv) return res.json({ok:false,error:'No qualifying 1.50-2.00 game found. Not published.'}); await v181SaveFreeSlip(r.date,_vv,'admin-generate'); return res.json({ok:true,generated:true,date:r.date,games:_vv.games,combined:_vv.combined}); }
     if(endpoint==='cron-daily'||endpoint==='warmup'){
       res.setHeader('Cache-Control','no-store');
@@ -407,4 +406,3 @@ module.exports = async (req,res)=>{
 return res.json({ok:true,message:'OddsGPT V171 backend running'});
   }catch(e){return res.status(500).json({ok:false,error:e.message||'Server error'});}
 };
-
