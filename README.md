@@ -1,16 +1,70 @@
-# OddsGPT Backend V71 FLAT - No folders needed
+# OddsGPT NG Backend
 
-Why flat? GitHub web upload flattens folders (api/index.js becomes index.js).
-This version puts the single function at BACKEND/index.js, not BACKEND/api/index.js.
-Vercel builds index.js as the only function via vercel.json builds.
+This repository deploys the backend as a Vercel Serverless Function.
 
-Files (all flat, drag all together):
-- index.js = single function, handles ALL endpoints: /api/health, /api/auth-login, /api/auth-register, /api/auth-verify, /api/auth-forgot, /api/football-today, /api/nba-today, /api/ai-pick, /api/paystack-initialize, /api/paystack-verify, /api/paystack-webhook, /api/payments, /api/admin-payments, /api/cleanup-pending, /api/sportybet-code
-- package.json
-- vercel.json (builds index.js, rewrites /api/* -> /index.js)
-- schema.sql
-- README.md
+## Repository layout
 
-Plans exact: FREE 0, BANGER 100 (1/day, note BANGER is for fun, small stake only, NO % , NO WhatsApp VIP), QUICK_WIN 200, DAILY_HUSTLE 300, TRY_AM 500, SHARP_GUY 2000, BABA_NLA 5000
-Deploy: BACKEND folder, Root Directory BACKEND, Node 22.x, Env SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY, PAYSTACK_SECRET_KEY, PAYSTACK_PUBLIC_KEY
-Webhook: https://oddsgpt-backend.vercel.app/api/paystack-webhook
+- `api/index.js` — the single API handler for the backend routes.
+- `package.json` — Node.js project metadata; uses ES modules and requires Node.js 20 or newer.
+- `vercel.json` — Vercel configuration and scheduled fixture-collection request.
+- `schema.sql` — legacy/partial schema reference. It is **not** a complete migration for every table used by the current API. Do not run it against production as a blanket setup or replacement.
+
+There is no `BACKEND/` directory and no root-level `index.js` in this repository.
+
+## Vercel project settings
+
+For the Vercel project connected to this repository:
+
+1. Set **Root Directory** to the repository root (the directory containing this README and `package.json`). Do not set it to `BACKEND`.
+2. Use the **Other** framework preset unless the project has a deliberate, separately documented preset.
+3. Use Node.js 20 or newer.
+4. Deploy from the intended branch only after reviewing the commit and deployment logs.
+
+The API handler is located at `/api/index.js`, so the function URL is:
+
+`https://<your-backend-domain>/api/index`
+
+The application currently uses the `endpoint` query parameter for its API routes, for example `/api/index?endpoint=status`.
+
+## Scheduled collection
+
+The current Vercel cron entry calls:
+
+`/api/index?endpoint=collect-fixtures`
+
+at `0 10 * * *` (10:00 UTC / 11:00 AM Africa/Lagos). Confirm the endpoint is healthy and idempotent before relying on the schedule.
+
+## Environment variables
+
+Configure secrets in Vercel Project Settings → Environment Variables. Never commit secret values.
+
+The current backend references these names:
+
+- `SUPABASE_URL`
+- `SUPABASE_ANON_KEY`
+- `SUPABASE_SERVICE_ROLE_KEY`
+- `API_FOOTBALL_KEY`
+- `API_BASKETBALL_KEY`
+- `GEMINI_API_KEY`
+- `GROQ_API_KEY`
+- `PAYSTACK_SECRET_KEY`
+- `PAYSTACK_PUBLIC_KEY`
+- `ADMIN_EMAILS`
+
+Availability flags from the status endpoint only confirm that an environment variable is present; they do not prove that a provider key is valid or that its API quota/entitlements work.
+
+## Production safety
+
+- Do not overwrite or reset Supabase customer, subscription, or payment data.
+- Do not apply `schema.sql` to production without first comparing it with the live schema and preparing a reviewed, additive migration.
+- Verify payment activation server-side with Paystack; a receipt or client-side claim is not proof of payment.
+- Test API routes and scheduled collection on a non-production deployment before promoting changes.
+- Keep the last known-good fixture cache if a scheduled provider request fails; do not publish fabricated fixtures or odds.
+
+## Paystack webhook
+
+Configure the Paystack webhook to point to:
+
+`https://<your-backend-domain>/api/index?endpoint=paystack-webhook`
+
+Confirm the deployed handler's actual webhook route and Paystack dashboard configuration before changing the live webhook URL.
