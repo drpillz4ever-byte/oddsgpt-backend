@@ -1543,10 +1543,18 @@ Plan: ${planDef.label}
     if(endpoint==='admin-publish-free'){
       const today=watBusinessDay();
       const games=body.games||body.slip||[];
-      const combined=Number(body.combined||calculateCombinedOdds(games));
-      if(!Array.isArray(games)||games.length!==1) return res.status(400).json({ok:false,error:'FREE slip requires exactly one selection'});
-      const odd=Number(games[0].odd||games[0].odds||combined);
-      if(!Number.isFinite(combined)||combined<1.5||combined>2.0||!Number.isFinite(odd)||odd<1.5||odd>2.0) return res.status(400).json({ok:false,error:'FREE selection odds must be 1.50–2.00'});
+      if(!Array.isArray(games)||games.length<1||games.length>3) return res.status(400).json({ok:false,error:'FREE slip must contain 1–3 selections'});
+      // Require a real decimal price for every leg; never treat missing odds as 1.00.
+      const legOdds=games.map(g=>Number(g && (g.odd ?? g.odds)));
+      if(legOdds.some(o=>!Number.isFinite(o)||o<=1)) return res.status(400).json({ok:false,error:'Every FREE selection must have verified decimal odds greater than 1.00'});
+      const calculated=legOdds.reduce((acc,o)=>acc*o,1);
+      const combined=Math.round(calculated*100)/100;
+      if(combined<1.5||combined>2.0) return res.status(400).json({ok:false,error:'FREE combined odds must be 1.50–2.00'});
+      if(body.combined!=null){
+        const submitted=Number(body.combined);
+        if(!Number.isFinite(submitted)||Math.abs(submitted-combined)>0.02) return res.status(400).json({ok:false,error:'Submitted combined odds do not match the product of the selection odds'});
+      }
+      if(games.some(g=>!g||!isFixtureValid(g)||!g.id)) return res.status(400).json({ok:false,error:'Every FREE selection must reference a valid fixture'});
       const existing=await supaGet(`daily_slips?date=eq.${today}&select=*&limit=1`);
       const payload={games,combined,bookmaker:body.bookmaker||'SportyBet',selected_at:new Date().toISOString()};
       const saved=existing&&existing.length?await supaFetch(`daily_slips?date=eq.${today}`,{method:'PATCH',body:payload}):await supaFetch('daily_slips',{method:'POST',body:{date:today,...payload}});
