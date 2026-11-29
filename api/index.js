@@ -799,11 +799,15 @@ Plan: ${planDef.label}
     if(!user) return res.status(401).json({ok:false, error:'Login first'});
     const reference=(body.reference||body.ref||'').toString().trim();
     if(!reference) return res.status(400).json({ok:false, error:'Reference required'});
-    // Check existing payment to prevent duplicate processing
-    const existingPay=await supaGet(`payments?reference=eq.${reference}&select=*&limit=1`);
+    // Resolve payment ownership before verification or subscription recovery. Never allow cross-account recovery.
+    const existingPay=await supaGet(`payments?reference=eq.${encodeURIComponent(reference)}&select=*&limit=1`);
+    if(existingPay&&existingPay.length){
+      const owner=String(existingPay[0].email||'').trim().toLowerCase();
+      if(!owner || owner!==user.email.toLowerCase()) return res.status(403).json({ok:false,error:'This payment reference belongs to another account.'});
+    }
     if(existingPay&&existingPay.length&&existingPay[0].status==='verified'){
       const pay=existingPay[0];
-      if(String(pay.email||'').toLowerCase()!==user.email.toLowerCase()&&!isAdminUser(user)) return res.status(403).json({ok:false,error:'Payment email does not match logged-in user'});
+      if(String(pay.email||'').trim().toLowerCase()!==user.email.toLowerCase()) return res.status(403).json({ok:false,error:'This payment belongs to a different account. Log in with the email used at checkout.'});
       let sub=await getActiveSubscription(pay.email);
       if(!sub) sub=await restoreVerifiedPaymentSubscription(pay.email,user.id);
       return res.json({ok:true,alreadyVerified:true,plan:pay.plan,paymentId:pay.payment_id,reference:pay.reference,transactionId:pay.transaction_id,expiresAt:sub?.expires_at||null,slips_left:sub?.slips_left??null,subscriptionActive:!!sub});
@@ -833,11 +837,8 @@ Plan: ${planDef.label}
       if(data.currency!=='NGN') return res.status(400).json({ok:false, error:'Currency must be NGN'});
       // Email check - must match logged-in user or allow recovery
       const payEmail=(data.customer?.email||data.metadata?.email||'').toLowerCase();
-      if(payEmail && payEmail!==user.email.toLowerCase()){
-        // Allow if admin or if existing payment email matches? For security, require same email unless admin
-        if(!isAdminUser(user)){
-          return res.status(403).json({ok:false, error:'Payment email does not match logged-in user'});
-        }
+      if(!payEmail || payEmail!==user.email.toLowerCase()){
+        return res.status(403).json({ok:false,error:'Paystack customer email must match the logged-in account. No subscription was granted.'});
       }
       // Duplicate transaction check via paystack_transaction_id
       const txnId=data.metadata?.transaction_id||'';
@@ -897,7 +898,7 @@ Plan: ${planDef.label}
     const pay=await supaGet(`payments?reference=eq.${ref}&select=*&limit=1`);
     if(!pay||!pay.length) return res.status(404).json({ok:false, error:'Payment not found'});
     const p=pay[0];
-    if(p.email.toLowerCase()!==user.email.toLowerCase() && !isAdminUser(user)){
+    if(String(p.email||'').trim().toLowerCase()!==user.email.toLowerCase()){
       return res.status(403).json({ok:false, error:'Not your payment'});
     }
     if(p.status==='verified'){
