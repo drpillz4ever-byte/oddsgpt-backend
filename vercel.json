@@ -1,14 +1,9 @@
 {
   "version": 2,
-  "functions": {
-    "api/index.js": {
-      "maxDuration": 60
-    }
-  },
-  "rewrites": [
+  "crons": [
     {
-      "source": "/api/index",
-      "destination": "/api/index.js"
+      "path": "/api/index?endpoint=collect-fixtures",
+      "schedule": "0 10 * * *"
     }
   ]
 }
