@@ -1362,8 +1362,138 @@ Plan: ${planDef.label}
   }
 
 
-  // ADMIN endpoints
+  // ADMIN endpoints — every operation is protected by the server-side allow-list.
   if(endpoint.startsWith('admin-')){
+    const admin=await getUser(req);
+    if(!admin||!isAdminUser(admin)) return res.status(403).json({ok:false,error:'Admin only'});
+    const audit=async(action,targetType,targetId,details={})=>{
+      try{ await supaPost('admin_audit_logs',{actor_email:admin.email,action,target_type:targetType,target_id:String(targetId||''),details,created_at:new Date().toISOString()}); }catch(e){ console.error('Admin audit write failed',e.message); }
+    };
+    if(endpoint==='admin-stats'||endpoint==='admin-overview'){
+      const payments=await supaGet('payments?select=*&order=created_at.desc&limit=100');
+      const subs=await supaGet('subscriptions?select=*&order=created_at.desc&limit=100');
+      const dailySlips=await supaGet('daily_slips?select=*&order=date.desc&limit=5');
+      const recentPayments=(payments||[]).slice(0,20);
+      const verified=(payments||[]).filter(p=>p.status==='verified');
+      const active=(subs||[]).filter(x=>x.status==='active'&&(!x.expires_at||new Date(x.expires_at)>new Date()));
+      const pending=(payments||[]).filter(p=>p.status==='pending');
+      const revenue=verified.reduce((n,p)=>n+Number(p.amount||0),0);
+      const logs=await supaGet('admin_audit_logs?select=*&order=created_at.desc&limit=8');
+      return res.json({
+        ok:true,
+        payments:recentPayments,
+        subscriptions:(subs||[]).slice(0,20),
+        dailySlips,
+        recentSlips:dailySlips,
+        recentPayments,
+        totalPayments:verified.length,
+        totalRevenue:revenue,
+        activeSubs:active.length,
+        stats:{users:null,activeSubscriptions:active.length,verifiedPayments:verified.length,pendingPayments:pending.length,revenueNaira:revenue},
+        auditLogs:logs||[]
+      });
+    }
+    if(endpoint==='admin-payments'){
+      const q=String((req.query&&req.query.q)||'').trim().toLowerCase();
+      const status=String((req.query&&req.query.status)||'').trim().toLowerCase();
+      let rows=await supaGet('payments?select=*&order=created_at.desc&limit=500');
+      rows=rows||[];
+      if(status) rows=rows.filter(p=>String(p.status||'').toLowerCase()===status);
+      if(q) rows=rows.filter(p=>[p.email,p.reference,p.payment_id,p.paystack_transaction_id,p.transaction_id,p.plan].some(v=>String(v||'').toLowerCase().includes(q)));
+      return res.json({ok:true,payments:rows});
+    }
+    if(endpoint==='admin-grant'){
+      if(method!=='POST') return res.status(405).json({ok:false,error:'POST required'});
+      const email=String(body.email||'').trim().toLowerCase();
+      const planKey=normalizePlanKey(body.plan||'');
+      const def=PLANS[planKey];
+      const reason=String(body.reason||'').trim();
+      if(!email||!email.includes('@')) return res.status(400).json({ok:false,error:'Valid customer email required'});
+      if(!def||planKey==='FREE') return res.status(400).json({ok:false,error:'Select a valid paid plan'});
+      if(reason.length<8) return res.status(400).json({ok:false,error:'Enter a clear admin grant reason (at least 8 characters)'});
+      if(!process.env.SUPABASE_URL||!process.env.SUPABASE_SERVICE_ROLE_KEY) return res.status(500).json({ok:false,error:'Supabase admin configuration missing'});
+      let authUser=null;
+      try{
+        const au=await fetch(process.env.SUPABASE_URL+'/auth/v1/admin/users?page=1&per_page=1000',{headers:{apikey:process.env.SUPABASE_SERVICE_ROLE_KEY,Authorization:'Bearer '+process.env.SUPABASE_SERVICE_ROLE_KEY}});
+        const aj=await au.json();
+        authUser=(aj.users||[]).find(u=>String(u.email||'').toLowerCase()===email)||null;
+      }catch(e){}
+      if(!authUser) return res.status(404).json({ok:false,error:'No registered customer account found for that email'});
+      const now=new Date(), expires=new Date(now.getTime()+def.days*86400000);
+      const paymentId=genPayId(), reference='ADMIN-'+Date.now()+'-'+Math.random().toString(36).slice(2,7).toUpperCase();
+      const pay=await supaFetch('payments',{method:'POST',body:{email,user_id:authUser.id,plan:def.label,amount:0,reference,payment_id:paymentId,paystack_transaction_id:null,transaction_id:reference,status:'manual_grant',payment_method:'admin_manual_grant',admin_grant:true,admin_email:admin.email,admin_reason:reason,created_at:now.toISOString()}});
+      if(!pay.ok) return res.status(500).json({ok:false,error:'Could not record manual grant: '+pay.error});
+      const old=await supaGet(`subscriptions?email=eq.${encodeURIComponent(email)}&status=eq.active&select=*&limit=10`);
+      for(const sub of (old||[])) await supaPatch(`subscriptions?id=eq.${sub.id}`,{status:'expired',expired_by_admin:admin.email,admin_expiry_reason:'Replaced by manual admin grant'});
+      const sub=await supaFetch('subscriptions',{method:'POST',body:{email,user_id:authUser.id,plan:def.label,amount:0,reference,payment_id:paymentId,transaction_id:reference,slips_left:def.total,daily_slips_left:def.perDay,total_slips:def.total,slips_used:0,per_day:def.perDay,expires_at:expires.toISOString(),status:'active',created_at:now.toISOString(),last_daily_reset:watToday(),manual_grant:true,admin_email:admin.email,admin_reason:reason}});
+      if(!sub.ok) return res.status(500).json({ok:false,error:'Payment audit record saved, but subscription activation failed. Contact support; do not grant again yet.'});
+      await audit('manual_subscription_grant','user',authUser.id,{email,plan:def.label,paymentId,reference,reason,expires_at:expires.toISOString()});
+      return res.json({ok:true,email,plan:def.label,paymentId,reference,expiresAt:expires.toISOString(),message:'Manual access grant recorded and activated.'});
+    }
+    if(endpoint==='admin-generate'){
+      if(method!=='POST') return res.status(405).json({ok:false,error:'POST required'});
+      const today=watToday();
+      const pool=await fetchPoolForDate(today);
+      const candidates=(pool||[]).filter(isFixtureValid).filter(g=>{
+        const odd=Number(g.odd||g.odds);
+        return Number.isFinite(odd)&&odd>=1.50&&odd<=2.00;
+      });
+      if(!candidates.length) return res.status(409).json({ok:false,error:'No real fixture with verified odds between 1.50 and 2.00 is available. No odds were invented.'});
+      const pick=candidates[0], odd=Number(pick.odd||pick.odds);
+      const games=[{...pick,odd,market:pick.market||pick.selection||'Market supplied by odds feed'}];
+      const existing=await supaGet(`daily_slips?date=eq.${today}&select=*&limit=1`);
+      let saved;
+      if(existing&&existing.length) saved=await supaFetch(`daily_slips?date=eq.${today}`,{method:'PATCH',body:{games,combined:odd,bookmaker:pick.bookmaker||'Odds feed',selected_at:new Date().toISOString()}});
+      else saved=await supaFetch('daily_slips',{method:'POST',body:{date:today,games,combined:odd,bookmaker:pick.bookmaker||'Odds feed',selected_at:new Date().toISOString()}});
+      if(!saved.ok) return res.status(500).json({ok:false,error:'Could not publish generated FREE selection: '+saved.error});
+      await audit('generate_free_slip','daily_slip',today,{match:pick.home+' vs '+pick.away,odd});
+      return res.json({ok:true,date:today,games,combined:odd,message:'Published one FREE selection using a real fixture and supplied odds.'});
+    }
+    if(endpoint==='admin-clear-pool'){
+      if(method!=='POST') return res.status(405).json({ok:false,error:'POST required'});
+      const today=watToday();
+      const a=await supaFetch(`pools?date=eq.${today}`,{method:'DELETE'});
+      const b=await supaFetch(`games_pool?date=eq.${today}`,{method:'DELETE'});
+      if(!a.ok&&!b.ok) return res.status(500).json({ok:false,error:'Could not clear today’s pool: '+(a.error||b.error)});
+      await audit('clear_today_fixture_pool','fixture_pool',today,{pools:a.ok,games_pool:b.ok});
+      return res.json({ok:true,date:today,message:'Today’s fixture pool cache was cleared. Historical pools and customer slips were not touched.'});
+    }
+    if(endpoint==='admin-complaints'){
+      const r=await supaGetDetailed('complaints?select=*&order=created_at.desc&limit=200');
+      if(!r.ok) return res.status(500).json({ok:false,error:'Complaints table unavailable: '+r.error,complaints:[]});
+      return res.json({ok:true,complaints:r.data||[]});
+    }
+    if(endpoint==='admin-audit'){
+      const logs=await supaGet('admin_audit_logs?select=*&order=created_at.desc&limit=200');
+      return res.json({ok:true,logs:logs||[]});
+    }
+    if(endpoint==='admin-system'){
+      const db=await supaGetDetailed('payments?select=id&limit=1');
+      return res.json({ok:true,checks:{supabase:!!process.env.SUPABASE_URL&&!!process.env.SUPABASE_SERVICE_ROLE_KEY,supabaseDatabase:db.ok,paystack:!!process.env.PAYSTACK_SECRET_KEY,football:!!process.env.API_FOOTBALL_KEY,basketball:!!process.env.API_BASKETBALL_KEY,gemini:!!process.env.GEMINI_API_KEY,groq:!!process.env.GROQ_API_KEY},environment:{node:process.version,timezone:'Africa/Lagos',adminEmail:admin.email},checkedAt:new Date().toISOString(),databaseError:db.ok?null:db.error});
+    }
+    if(endpoint==='admin-publish-free'){
+      const today=watToday();
+      const games=body.games||body.slip||[];
+      const combined=Number(body.combined||calculateCombinedOdds(games));
+      if(!Array.isArray(games)||games.length!==1) return res.status(400).json({ok:false,error:'FREE slip requires exactly one selection'});
+      const odd=Number(games[0].odd||games[0].odds||combined);
+      if(!Number.isFinite(combined)||combined<1.5||combined>2.0||!Number.isFinite(odd)||odd<1.5||odd>2.0) return res.status(400).json({ok:false,error:'FREE selection odds must be 1.50–2.00'});
+      const existing=await supaGet(`daily_slips?date=eq.${today}&select=*&limit=1`);
+      const payload={games,combined,bookmaker:body.bookmaker||'SportyBet',selected_at:new Date().toISOString()};
+      const saved=existing&&existing.length?await supaFetch(`daily_slips?date=eq.${today}`,{method:'PATCH',body:payload}):await supaFetch('daily_slips',{method:'POST',body:{date:today,...payload}});
+      if(!saved.ok) return res.status(500).json({ok:false,error:'Could not publish FREE slip: '+saved.error});
+      await audit('publish_free_slip','daily_slip',today,{combined,bookmaker:payload.bookmaker});
+      return res.json({ok:true,date:today,message:'FREE selection published.'});
+    }
+    if(endpoint==='admin-stats-legacy'){
+      const payments=await supaGet('payments?select=*&order=created_at.desc&limit=100');
+      const subs=await supaGet('subscriptions?select=*&order=created_at.desc&limit=100');
+      return res.json({ok:true,payments:payments||[],subscriptions:subs||[]});
+    }
+  }
+
+  return res.status(404).json({ok:false, error:'Endpoint not found: '+endpoint});
+}
     const user=await getUser(req);
     if(!user||!isAdminUser(user)) return res.status(403).json({ok:false, error:'Admin only'});
     if(endpoint==='admin-stats'){
