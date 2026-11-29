@@ -289,12 +289,15 @@ function generateSafeSlip(candidates){
   let combined=1;
   for(const g of valid){
     if(selected.length>=7) break;
-    const odd = parseFloat(g.odd||g.odds);
-    if(!Number.isFinite(odd)) continue;
+    const odd = Number(g.odd??g.odds);
+    const market=String(g.market||g.selection||'').trim();
+    const bookmaker=String(g.bookmaker||'').trim();
+    // Do not manufacture a market label or bookmaker for an unverified price.
+    if(!Number.isFinite(odd)||odd<=1||!market||!bookmaker||!g.id) continue;
     if(odd<1.2 || odd>2.0) continue;
     const newCombined = combined*odd;
     if(newCombined>3.00) continue;
-    selected.push({...g, odd: Math.round(odd*100)/100, market: g.market||'Home Win / Over 1.5 / Double Chance - evidence based'});
+    selected.push({...g, odd: Math.round(odd*100)/100, market, bookmaker});
     combined=newCombined;
     if(combined>=2.00 && combined<=3.00 && selected.length>=1) break;
   }
@@ -302,15 +305,15 @@ function generateSafeSlip(candidates){
   combined = calculateCombinedOdds(selected);
   if(combined<2.00 || combined>3.00){
     // If not in range, try adjust to 1 selection with odd 2-3 if available
-    const single = valid.find(g=>{ const o=parseFloat(g.odd||1.5); return o>=2.0 && o<=3.0; });
+    const single = valid.find(g=>{ const o=Number(g.odd??g.odds); return Number.isFinite(o)&&o>=2.0&&o<=3.0&&String(g.market||g.selection||'').trim()&&String(g.bookmaker||'').trim()&&g.id; });
     if(single){
-      selected=[{...single, odd: parseFloat(single.odd||2.2)}];
-      combined=parseFloat(single.odd||2.2);
+      selected=[{...single, odd:Number(single.odd??single.odds), market:single.market||single.selection, bookmaker:single.bookmaker}];
+      combined=Number(single.odd??single.odds);
     } else {
       return null; // Do not invent
     }
   }
-  return {games:selected, combined: Math.round(combined*100)/100, bookmaker:'SportyBet / 1xBet - real odds where available'};
+  return {games:selected, combined: Math.round(combined*100)/100, bookmaker:selected[0].bookmaker};
 }
 function generateAdditionalSlip(candidates, maxLegs, targetRange){
   let valid=(candidates||[]).filter(isFixtureValid);
@@ -320,12 +323,14 @@ function generateAdditionalSlip(candidates, maxLegs, targetRange){
   let combined=1;
   for(const g of valid){
     if(selected.length>=maxLegs) break;
-    const odd=parseFloat(g.odd||g.odds);
-    if(!Number.isFinite(odd)) continue;
+    const odd=Number(g.odd??g.odds);
+    const market=String(g.market||g.selection||'').trim();
+    const bookmaker=String(g.bookmaker||'').trim();
+    if(!Number.isFinite(odd)||odd<=1||!market||!bookmaker||!g.id) continue;
     if(odd<1.05) continue;
     const newCombined=combined*odd;
     if(newCombined>maxOdds) continue;
-    selected.push({...g, odd: Math.round(odd*100)/100, market: g.market||'Evidence based'});
+    selected.push({...g, odd: Math.round(odd*100)/100, market, bookmaker});
     combined=newCombined;
     if(combined>= (targetRange?.min||1) && combined<= (targetRange?.max||100) ) {
       if(Math.random()>0.5) break;
@@ -334,7 +339,7 @@ function generateAdditionalSlip(candidates, maxLegs, targetRange){
   if(!selected.length) return null;
   combined=calculateCombinedOdds(selected);
   if(combined>100) return null; // hard max
-  return {games:selected, combined, bookmaker:'Real odds'};
+  return {games:selected, combined, bookmaker:selected[0].bookmaker};
 }
 function generateBangerSlip(candidates){
   return generateAdditionalSlip(candidates, 20, {min:1, max:100});
