@@ -258,7 +258,7 @@ async function fetchPoolForDate(dateStr){
   if(pools && pools.length && pools[0].candidates){
     let cand=pools[0].candidates;
     if(typeof cand==='string'){ try{ cand=JSON.parse(cand);}catch(e){} }
-    if(Array.isArray(cand) && cand.length) return cand;
+    if(Array.isArray(cand) && cand.length && cand.some(isVerifiedOddsSelection)) return cand;
   }
   // Try games_pool legacy
   const gp = await supaGet(`games_pool?date=eq.${dateStr}&select=*&limit=1`);
