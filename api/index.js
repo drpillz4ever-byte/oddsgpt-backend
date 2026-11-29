@@ -1053,7 +1053,7 @@ Plan: ${planDef.label}
     const requestId=(b.requestId||'').toString().trim() || ('ai-'+Date.now()+'-'+Math.random().toString(36).slice(2,8));
     if(!prompt || prompt.length<3) return res.status(400).json({ok:false, error:'Enter your request first'});
     if(prompt.length>4000) return res.status(400).json({ok:false, error:'Request too long (max 4000 chars)'});
-    if(!['match-analysis','alternative-market','edit-slip','custom-slip'].includes(type)) return res.status(400).json({ok:false, error:'Invalid AI type'});
+    if(!['match-analysis','alternative-market','edit-slip','custom-slip','safe-picks','value-picks','goals-specialist','match-winners','btts','corners-specialist','first-half-specialist','player-specials','basketball-moneyline','basketball-spread','basketball-totals','basketball-team-totals','basketball-halves-quarters','basketball-player-props'].includes(type)) return res.status(400).json({ok:false, error:'Invalid AI type'});
     // Rate limiting: max 1 request per 3 seconds per user (prevent double-click burst)
     const rateKey = 'ai-rate-'+user.email;
     const nowMs = Date.now();
@@ -1093,11 +1093,68 @@ Plan: ${planDef.label}
     // Build AI prompt with business rules - AI must respect plan limits, never invent odds
     const systemRules = `You are OddsGPT AI, a sports analysis assistant. Rules: Use only real fixtures and verified odds from API-Football / basketball API data provided. Never invent fixtures, odds, injuries, statistics, standings or results. If data unavailable, say so. Never claim guaranteed wins or profit. Respect plan: ${planDef.label} - Max ${planDef.max} selections per slip, combined odds ${planDef.oddsMin}-${planDef.oddsMax}, SAFE slip max 7 selections targeting ${planDef.safeOddsMin||'N/A'}-${planDef.safeOddsMax||'N/A'}. SAFE counts toward daily slip allowance. AI must never bypass these. For EDIT SLIP, recalculate combined odds accurately (multiply decimal odds). For CUSTOM SLIP, respect selection and odds limits. For ALTERNATIVE MARKETS, use actual available market info, never invent bookmaker odds. For MATCH ANALYSIS, review form, home/away, standings, H2H, injuries/news if available, explain markets and risks.`;
 
-    let userPrompt = '';
-    if(type==='match-analysis') userPrompt = 'MATCH ANALYSIS: '+prompt;
-    if(type==='alternative-market') userPrompt = 'ALTERNATIVE MARKETS: '+prompt+' - Suggest alternative markets, explain why they fit, use actual available market info, never invent odds.';
-    if(type==='edit-slip') userPrompt = 'EDIT MY SLIP: '+prompt+' - Explain weaknesses, suggest replacements from real fixtures/odds, allow removal/replacement, recalculate combined odds accurately.';
-    if(type==='custom-slip') userPrompt = 'BUILD CUSTOM SLIP: '+prompt+' - Respect plan '+planDef.label+' limits: max '+planDef.max+' selections, combined '+planDef.oddsMin+'-'+planDef.oddsMax+'. Use genuine fixtures and verified odds.';
+    const modeRules={
+      'safe-picks':'SAFE PICKS: Compare only relatively lower-variance options in the verified market records. Never call any outcome safe or guaranteed.',
+      'value-picks':'VALUE PICKS: Calculate bookmaker implied probability as 1/decimal odds. Only estimate independent probability when adequate supporting statistics exist; otherwise state that value cannot be established.',
+      'goals-specialist':'GOALS SPECIALIST: Use only supplied match/team goals, over/under, totals or half-specific goals markets.',
+      'match-winners':'MATCH WINNERS: Use only supplied 1X2, home/draw/away, double chance, draw-no-bet or result markets.',
+      'btts':'BOTH TEAMS TO SCORE: Use only supplied BTTS Yes/No markets.',
+      'corners-specialist':'CORNERS SPECIALIST: Use only supplied total/team/half-time corners markets.',
+      'first-half-specialist':'FIRST-HALF SPECIALIST: Use only supplied first-half result, goals, corners or cards markets.',
+      'player-specials':'PLAYER SPECIALS: Use only supplied player markets with named player, market line and bookmaker price.',
+      'custom-slip':'CUSTOM ACCUMULATOR: Build a slip only from supplied priced market records. Respect plan selection limit and max combined odds 100.00. Multiply decimal odds accurately.',
+      'basketball-moneyline':'BASKETBALL MONEYLINE: Analyse only basketball fixtures and actual bookmaker moneyline / match-winner markets. No football selections.',
+      'basketball-spread':'BASKETBALL SPREAD: Analyse only basketball handicap/spread markets with actual line and bookmaker decimal price.',
+      'basketball-totals':'BASKETBALL TOTALS: Analyse only basketball full-game total points over/under markets with actual line and bookmaker price.',
+      'basketball-team-totals':'BASKETBALL TEAM TOTALS: Analyse only basketball home/away team points totals with actual line and bookmaker price.',
+      'basketball-halves-quarters':'BASKETBALL HALVES / QUARTERS: Analyse only priced first-half, second-half or quarter markets.',
+      'basketball-player-props':'BASKETBALL PLAYER PROPS: Analyse only named-player points, rebounds, assists, threes or combo props with actual lines and bookmaker prices.'
+    };
+    let userPrompt='';
+    if(type==='match-analysis') userPrompt='MATCH ANALYSIS: '+prompt;
+    else if(type==='alternative-market') userPrompt='ALTERNATIVE MARKETS: '+prompt+' Use only supplied actual market records and prices.';
+    else if(type==='edit-slip') userPrompt='EDIT MY SLIP: '+prompt+' Suggest replacements only from supplied priced market records and recalculate combined odds.';
+    else userPrompt=(modeRules[type]||'MATCH ANALYSIS')+' User request: '+prompt;
+
+    const days=[watToday(),watDatePlus(1),watDatePlus(2)];
+    let poolRows=[];
+    for(const day of days){const rows=await fetchPoolForDate(day);if(Array.isArray(rows))poolRows.push(...rows);if(poolRows.length>=60)break;}
+    const requestedSport=String(b.sport||'FOOTBALL').toUpperCase();
+    const basketballModes=['basketball-moneyline','basketball-spread','basketball-totals','basketball-team-totals','basketball-halves-quarters','basketball-player-props'];
+    const isBasketballRow=x=>/basket|nba|wnba|euroleague|nbl|ncaa/i.test(String(x.sport||x.sport_name||x.league||x.competition||''));
+    const isFootballRow=x=>/football|soccer/i.test(String(x.sport||x.sport_name||''));
+    if(basketballModes.includes(type)) poolRows=poolRows.filter(isBasketballRow);
+    else if(requestedSport==='BASKETBALL') poolRows=poolRows.filter(isBasketballRow);
+    else if(requestedSport==='FOOTBALL') poolRows=poolRows.filter(x=>!isBasketballRow(x));
+    const marketName=x=>String(x.market||x.selection||x.market_name||'').trim();
+    const priceOf=x=>Number(x.odd??x.odds??x.price??x.decimal_odds);
+    const patterns={
+      'basketball-moneyline':/money.?line|match winner|winner|2.?way|3.?way/i,
+      'basketball-spread':/spread|handicap|point handicap/i,
+      'basketball-totals':/total points|game total|over|under/i,
+      'basketball-team-totals':/team total|home points|away points|team points/i,
+      'basketball-halves-quarters':/half|quarter|q1|q2|q3|q4|1st half|2nd half/i,
+      'basketball-player-props':/player|points|rebounds|assists|three.?pointer|3.?pointer|steals|blocks/i,
+      'goals-specialist':/goal|over|under|team total|total goals/i,
+      'match-winners':/1x2|home win|away win|draw|double chance|draw no bet|match result/i,
+      'btts':/both teams to score|\bBTTS\b/i,
+      'corners-specialist':/corner/i,
+      'first-half-specialist':/first half|1st half|half.?time|1h\b/i,
+      'player-specials':/player|goalscorer|shots|assist|to be booked|player card/i
+    };
+    let eligible=poolRows.filter(x=>isFixtureValid(x)&&marketName(x)&&Number.isFinite(priceOf(x))&&priceOf(x)>1&&priceOf(x)<=100);
+    if(patterns[type]) eligible=eligible.filter(x=>patterns[type].test(marketName(x)));
+    const evidence=eligible.slice(0,35).map(x=>({fixtureId:x.id||x.fixture_id||null,home:x.home||x.home_team||null,away:x.away||x.away_team||null,league:x.league||x.competition||null,kickoff:x.time||x.date||null,market:marketName(x),line:x.line||x.handicap||null,decimalOdds:priceOf(x),bookmaker:x.bookmaker||x.bookmaker_name||null,source:x.source||x.provider||null}));
+    const pricedModes=['safe-picks','value-picks','goals-specialist','match-winners','btts','corners-specialist','first-half-specialist','player-specials','custom-slip','basketball-moneyline','basketball-spread','basketball-totals','basketball-team-totals','basketball-halves-quarters','basketball-player-props'];
+    if(pricedModes.includes(type)&&!evidence.length){
+      await releaseAIRequest(user.email,dateStr,requestId);
+      return res.status(409).json({ok:false,error:'No matching sport-specific bookmaker market with a real decimal price is currently available in the OddsGPT data pool. No odds or selections were invented.',code:'NO_VERIFIED_MARKETS'});
+    }
+    userPrompt+='\n\nVERIFIED PRICED MARKET RECORDS FROM EXISTING ODDSGPT POOL (sport='+requestedSport+', use only these for priced selections): '+JSON.stringify(evidence);
+    if(type==='safe-picks')userPrompt+='\nRank relative risk only; do not promise outcomes.';
+    if(type==='value-picks')userPrompt+='\nClearly separate implied probability from independent estimated probability; do not claim value without evidence.';
+    if(type==='custom-slip')userPrompt+='\nReturn each exact fixture, market, line, bookmaker and price, plus mathematically calculated combined odds. Never invent missing legs.';
+
 
     // Call Gemini (main) then Groq (cross-check) - if keys missing, return honest error, never mock
     let aiResponse = '';
