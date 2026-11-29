@@ -1,3 +1,4 @@
+
 // OddsGPT Backend V171 - REAL games + REAL prediction - Deploy as api/index.js in oddsgpt-backend repo
 // Env in Vercel: SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY, PAYSTACK_SECRET_KEY, PAYSTACK_PUBLIC_KEY, API_FOOTBALL_KEY, API_BASKETBALL_KEY, ADMIN_EMAILS
 const PLANS = {
@@ -353,7 +354,7 @@ module.exports = async (req,res)=>{
       const v=await fetch('https://api.paystack.co/transaction/verify/'+encodeURIComponent(ref),{headers:{Authorization:'Bearer '+process.env.PAYSTACK_SECRET_KEY}});
       const data=await v.json(); if(!data.status||data.data.status!=='success') return res.status(400).json({ok:false,error:'Payment not verified'});
       const plan=(data.data.metadata?.plan||'').toUpperCase(); const cfg=PLANS[plan]||{days:1};
-      const email=(data.data.customer?.email||body.email||'').toString(); const userId=(data.data.metadata?.user_id||'').toString();
+      let email=(data.data.customer?.email||body.email||'').toString(); try{ const _u=await getUser(req); if(_u && _u.email) email=_u.email; }catch(e){} const userId=(data.data.metadata?.user_id||'').toString();
       const _existingPay = await supaGet('payments?reference=eq.'+encodeURIComponent(ref)+'&select=*&limit=1');
       if(_existingPay && _existingPay.length && _existingPay[0].status==='success'){ return res.json({ok:true,plan,expiresAt:new Date().toISOString(),amount:data.data.amount/100,paymentId:_existingPay[0].payment_id,reference:ref,paystack_transaction_id:_existingPay[0].paystack_transaction_id||null,duplicate:true,note:'Already credited - not credited twice.'}); }
       if(data.data.status!=='success'){ try{ if(_existingPay && _existingPay.length) await supaPatch('payments?reference=eq.'+encodeURIComponent(ref),{status:'failed',paystack_transaction_id:String(data.data.id||'')}); }catch(e){} return res.status(400).json({ok:false,error:'Payment not verified - not credited.'}); } const payId = (_existingPay && _existingPay.length && _existingPay[0].payment_id) ? _existingPay[0].payment_id : genPayId(); const amount=data.data.amount/100; try{ if(_existingPay && _existingPay.length) await supaPatch('payments?reference=eq.'+encodeURIComponent(ref),{status:'success',paystack_transaction_id:String(data.data.id||''),amount}); else await supaPost('payments',{email,plan,amount,reference,payment_id:payId,paystack_transaction_id:String(data.data.id||''),status:'success',created_at:new Date().toISOString()}); }catch(e){}
@@ -406,3 +407,4 @@ module.exports = async (req,res)=>{
 return res.json({ok:true,message:'OddsGPT V171 backend running'});
   }catch(e){return res.status(500).json({ok:false,error:e.message||'Server error'});}
 };
+
