@@ -451,9 +451,15 @@ async function getActiveSubscription(email){
 }
 async function getAIUsage(email){
   const today=watBusinessDay();
-  const rows=await supaGet(`ai_usage?email=eq.${email}&date=eq.${today}&select=*&limit=1`);
-  if(!rows||!rows.length) return {email, date:today, count:0, last_hash:''};
-  return rows[0];
+  const empty={email, date:today, count:0, last_hash:''};
+  try{
+    const rows=await supaGet(`ai_usage?email=eq.${encodeURIComponent(email)}&date=eq.${today}&select=*&limit=1`);
+    const row=Array.isArray(rows)&&rows.length ? rows[0] : null;
+    return row && typeof row==='object' ? {...empty,...row,count:Number(row.count)||0} : empty;
+  }catch(e){
+    console.error('AI usage lookup failed; using safe zero-usage fallback:',e.message);
+    return empty;
+  }
 }
 async function incrementAIUsage(email, plan, qHash, answer){
   const today=watToday();
@@ -1097,8 +1103,10 @@ Plan: ${planDef.label}
     // Increment AI usage after success (prevent double count handled above)
     await incrementAIUsage(user.email, planDef.label, qHash, answer);
     const newUsage=await getAIUsage(user.email);
-    const remaining=planDef.ai===-1?'unlimited':Math.max(0, planDef.ai - newUsage.count);
-    return res.json({ok:true, answer, model: process.env.GEMINI_API_KEY?'Gemini + Groq':'OddsGPT AI', usage:{used:newUsage.count, limit:planDef.ai===-1?'unlimited':planDef.ai, remaining, plan:planDef.label}, slip});
+    const safeNewUsage=newUsage&&typeof newUsage==='object'?newUsage:{count:0};
+    const usedCount=Number(safeNewUsage.count)||0;
+    const remaining=planDef.ai===-1?'unlimited':Math.max(0, planDef.ai - usedCount);
+    return res.json({ok:true, answer, model: process.env.GEMINI_API_KEY?'Gemini + Groq':'OddsGPT AI', usage:{used:usedCount, limit:planDef.ai===-1?'unlimited':planDef.ai, remaining, plan:planDef.label}, slip});
   }
 
   // GENERATE SLIP - for additional slips (non-AI path, but also checks)
