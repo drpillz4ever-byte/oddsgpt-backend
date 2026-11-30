@@ -710,12 +710,17 @@ export default async function handler(req, res){
           const rows=normalized.map(f=>({date,sport,provider:f.provider,provider_fixture_id:f.provider_fixture_id,fixture:f,collected_at:collectedAt}));
           let saved=0;
           if(rows.length){
-            const write=await supaFetch('fixture_cache?on_conflict=date,sport,provider,provider_fixture_id',{
-              method:'POST',body:rows,
-              headers:{Prefer:'resolution=merge-duplicates,return=representation'}
-            });
-            if(!write.ok) throw new Error('Fixture cache write failed: '+write.error);
-            saved=Array.isArray(write.data)?write.data.length:rows.length;
+            // Keep PostgREST writes small enough for Supabase statement timeouts.
+            const batchSize=25;
+            for(let offset=0;offset<rows.length;offset+=batchSize){
+              const batch=rows.slice(offset,offset+batchSize);
+              const write=await supaFetch('fixture_cache?on_conflict=date,sport,provider,provider_fixture_id',{
+                method:'POST',body:batch,
+                headers:{Prefer:'resolution=merge-duplicates,return=representation'}
+              });
+              if(!write.ok) throw new Error('Fixture cache write failed at row '+offset+': '+write.error);
+              saved+=Array.isArray(write.data)?write.data.length:batch.length;
+            }
           }
           results.push({date,sport,ok:true,fetched:fixtures.length,normalized:rows.length,saved});
         }catch(e){
