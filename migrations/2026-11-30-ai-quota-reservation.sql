@@ -67,7 +67,7 @@ BEGIN
 
   SELECT COALESCE(u.count, 0) INTO v_used
   FROM public.ai_usage u
-  WHERE lower(u.email) = lower(p_email) AND u.date = p_date
+  WHERE lower(u.email) = lower(p_email) AND u.date::text = p_date::text
   FOR UPDATE;
 
   v_used := COALESCE(v_used, 0);
@@ -125,7 +125,7 @@ BEGIN
     SET count = GREATEST(count - 1, 0),
         updated_at = now()
     WHERE lower(email) = lower(p_email)
-      AND date = p_date;
+      AND date::text = p_date::text;
   END IF;
 END;
 $$;
