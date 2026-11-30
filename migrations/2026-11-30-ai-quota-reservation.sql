@@ -27,7 +27,9 @@ CREATE TABLE IF NOT EXISTS public.ai_requests (
 CREATE UNIQUE INDEX IF NOT EXISTS ai_requests_email_date_request_uidx
   ON public.ai_requests (lower(email), date, request_id);
 
-CREATE OR REPLACE FUNCTION public.oddsgpt_reserve_ai_request(
+-- Recreate the reservation RPC to ensure its return shape matches the backend.
+DROP FUNCTION IF EXISTS public.oddsgpt_reserve_ai_request(text, date, text, integer, text);
+CREATE FUNCTION public.oddsgpt_reserve_ai_request(
   p_email text,
   p_date date,
   p_plan text,
@@ -48,7 +50,6 @@ BEGIN
     RAISE EXCEPTION 'Invalid AI quota reservation arguments';
   END IF;
 
-  -- Serialize reservations for the same account and business day.
   PERFORM pg_advisory_xact_lock(hashtext(lower(p_email)), hashtext(p_date::text));
 
   IF EXISTS (
@@ -90,5 +91,46 @@ BEGIN
 END;
 $$;
 
+-- Release a reservation only when the matching request record exists.
+-- This makes retries safe and prevents quota counts from going negative.
+DROP FUNCTION IF EXISTS public.oddsgpt_release_ai_request(text, date, text);
+CREATE FUNCTION public.oddsgpt_release_ai_request(
+  p_email text,
+  p_date date,
+  p_request_id text
+)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_deleted_id uuid;
+BEGIN
+  IF p_email IS NULL OR btrim(p_email) = '' OR p_date IS NULL
+     OR p_request_id IS NULL OR btrim(p_request_id) = '' THEN
+    RAISE EXCEPTION 'Invalid AI quota release arguments';
+  END IF;
+
+  PERFORM pg_advisory_xact_lock(hashtext(lower(p_email)), hashtext(p_date::text));
+
+  DELETE FROM public.ai_requests
+  WHERE lower(email) = lower(p_email)
+    AND date = p_date
+    AND request_id = p_request_id
+  RETURNING id INTO v_deleted_id;
+
+  IF v_deleted_id IS NOT NULL THEN
+    UPDATE public.ai_usage
+    SET count = GREATEST(count - 1, 0),
+        updated_at = now()
+    WHERE lower(email) = lower(p_email)
+      AND date = p_date;
+  END IF;
+END;
+$$;
+
 REVOKE ALL ON FUNCTION public.oddsgpt_reserve_ai_request(text, date, text, integer, text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.oddsgpt_reserve_ai_request(text, date, text, integer, text) TO service_role;
+REVOKE ALL ON FUNCTION public.oddsgpt_release_ai_request(text, date, text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.oddsgpt_release_ai_request(text, date, text) TO service_role;
