@@ -243,12 +243,29 @@ function flattenProviderOdds(entries, sport, collectedAt){
 async function fetchProviderFixtures(url, key, header){
   const r=await fetch(url,{method:'GET',headers:{[header]:key}});
   const raw=await r.text();
-  let data; try{data=raw?JSON.parse(raw):{};}catch(e){throw new Error('Provider returned invalid JSON');}
-  if(!r.ok) throw new Error('Provider HTTP '+r.status);
-  if(data.errors && (Array.isArray(data.errors)?data.errors.length:Object.keys(data.errors).length)){
-    throw new Error('Provider API returned an error');
+  let data;
+  try{data=raw?JSON.parse(raw):{};}
+  catch(e){throw new Error('Provider returned invalid JSON (HTTP '+r.status+')');}
+  const host=(()=>{try{return new URL(url).hostname;}catch(e){return 'sports provider';}})();
+  const safeMessage=(value)=>{
+    let message=typeof value==='string'?value:JSON.stringify(value);
+    message=String(message||'Unknown provider error')
+      .replaceAll(String(key||''),'[redacted]')
+      .replace(/Bearer\\s+\\S+/gi,'Bearer [redacted]')
+      .replace(/(api[-_ ]?key|token|authorization)(["'\\s:=]+)[^,"'}\\s]+/gi,'$1$2[redacted]')
+      .slice(0,400);
+    return message;
+  };
+  const errors=data.errors;
+  const hasErrors=errors && (Array.isArray(errors)?errors.length:Object.keys(errors).length);
+  if(!r.ok){
+    const detail=hasErrors?safeMessage(errors):safeMessage(data.message||data.error||('HTTP '+r.status));
+    throw new Error(host+' returned HTTP '+r.status+': '+detail);
   }
-  if(!Array.isArray(data.response)) throw new Error('Provider response did not contain a fixture list');
+  if(hasErrors) throw new Error(host+' API error: '+safeMessage(errors));
+  if(!Array.isArray(data.response)){
+    throw new Error(host+' response did not contain a fixture list (HTTP '+r.status+')');
+  }
   return data.response;
 }
 
