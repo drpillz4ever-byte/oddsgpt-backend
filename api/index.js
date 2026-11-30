@@ -480,7 +480,7 @@ async function incrementAIUsage(email, plan, qHash, answer){
 async function callGemini(prompt){
   if(!process.env.GEMINI_API_KEY) return null;
   try{
-    const r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${process.env.GEMINI_API_KEY}`,{
+    const r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key=${process.env.GEMINI_API_KEY}`,{
       method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({contents:[{parts:[{text:prompt}]}]})
     });
@@ -1544,7 +1544,7 @@ Plan: ${planDef.label}
     let sources = [];
     try{
       if(process.env.GEMINI_API_KEY){
-        const geminiRes = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key='+process.env.GEMINI_API_KEY, {
+        const geminiRes = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key='+process.env.GEMINI_API_KEY, {
           method:'POST', headers:{'Content-Type':'application/json'},
           body: JSON.stringify({contents:[{parts:[{text: systemRules+'\n\nUser request: '+userPrompt}]}]})
         });
