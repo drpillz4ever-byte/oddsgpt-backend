@@ -244,8 +244,12 @@ async function fetchProviderFixtures(url, key, header, usage=null){
   const r=await fetch(url,{method:'GET',headers:{[header]:key}});
   if(Array.isArray(usage)){
     let host='sports provider'; try{host=new URL(url).hostname;}catch(e){}
+    const requestUrl=new URL(url);
     usage.push({
       provider:host,
+      endpoint:requestUrl.pathname,
+      requestedAt:new Date().toISOString(),
+      httpStatus:r.status,
       dailyLimit:r.headers.get('x-ratelimit-requests-limit'),
       dailyRemaining:r.headers.get('x-ratelimit-requests-remaining'),
       minuteLimit:r.headers.get('x-ratelimit-limit'),
@@ -646,6 +650,20 @@ export default async function handler(req, res){
   }
   if(endpoint==='warmup'){ return res.json({ok:true, date:watToday()}); }
 
+  if(endpoint==='provider-quota'){
+    const user=await getUser(req);
+    if(!user) return res.status(401).json({ok:false,error:'Login required',code:'LOGIN_REQUIRED'});
+    if(!isAdminUser(user)) return res.status(403).json({ok:false,error:'Admin access required',code:'ADMIN_REQUIRED'});
+    const logs=await supaGetDetailed('provider_quota_logs?select=provider,endpoint,requested_at,http_status,daily_limit,daily_remaining,minute_limit,minute_remaining&order=requested_at.desc&limit=200');
+    if(!logs.ok) return res.status(503).json({ok:false,error:'Quota history is unavailable. Apply migrations/2026-11-30-provider-quota-logs.sql first.',details:logs.error});
+    const rows=Array.isArray(logs.data)?logs.data:[];
+    const latestByProvider={};
+    for(const row of rows){
+      if(!latestByProvider[row.provider]) latestByProvider[row.provider]=row;
+    }
+    return res.json({ok:true,source:'provider-response-headers',latestByProvider,history:rows});
+  }
+
   if(endpoint==='fixture-summary'){
     const requestUrl=new URL(req.url||'/', 'https://oddsgpt.internal');
     const query=req.query||Object.fromEntries(requestUrl.searchParams.entries());
@@ -816,6 +834,17 @@ export default async function handler(req, res){
           results.push({date,sport,ok:false,error:e.message});
         }
       }
+    }
+    if(providerUsage.length){
+      const quotaRows=providerUsage.map(item=>({
+        provider:item.provider,endpoint:item.endpoint,requested_at:item.requestedAt,
+        http_status:item.httpStatus,daily_limit:item.dailyLimit,daily_remaining:item.dailyRemaining,
+        minute_limit:item.minuteLimit,minute_remaining:item.minuteRemaining
+      }));
+      const quotaWrite=await supaFetch('provider_quota_logs',{
+        method:'POST',body:quotaRows,headers:{Prefer:'return=minimal'}
+      });
+      if(!quotaWrite.ok) console.error('Provider quota history could not be saved:',quotaWrite.error);
     }
     const failures=results.filter(x=>!x.ok&&!x.skipped).length;
     const successes=results.filter(x=>x.ok).length;
