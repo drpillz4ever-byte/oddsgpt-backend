@@ -1355,7 +1355,7 @@ Plan: ${planDef.label}
   // ===== V200 SINGLE AI - SERVER IS SOURCE OF TRUTH =====
   // Helpers: Lagos date, quota, duplicate protection, rate limiting
   function lagosDateStr(){ return watBusinessDay(); }
-  async function getAIUsage(email, dateStr){
+  async function getAIUsageForDate(email, dateStr){
     try{
       const rows = await supaGet(`ai_usage?email=eq.${encodeURIComponent(email)}&date=eq.${dateStr}&select=*&limit=1`);
       return rows && rows.length ? rows[0] : null;
@@ -1366,10 +1366,10 @@ Plan: ${planDef.label}
     // We store requestId in ai_requests table if exists, else check ai_usage history
     try{
       const existing = await supaGet(`ai_requests?request_id=eq.${encodeURIComponent(requestId)}&select=*&limit=1`);
-      if(existing && existing.length) return {duplicate:true, usage: await getAIUsage(email, dateStr)};
+      if(existing && existing.length) return {duplicate:true, usage: await getAIUsageForDate(email, dateStr)};
     }catch(e){}
     // Increment ai_usage
-    const cur = await getAIUsage(email, dateStr);
+    const cur = await getAIUsageForDate(email, dateStr);
     if(cur){
       await supaPatch(`ai_usage?email=eq.${encodeURIComponent(email)}&date=eq.${dateStr}`, {count: (cur.count||0)+1, plan: planLabel});
     } else {
@@ -1377,7 +1377,7 @@ Plan: ${planDef.label}
     }
     // Record requestId for duplicate protection
     try{ await supaPost('ai_requests', {email, date: dateStr, request_id: requestId, plan: planLabel}); }catch(e){}
-    return {duplicate:false, usage: await getAIUsage(email, dateStr)};
+    return {duplicate:false, usage: await getAIUsageForDate(email, dateStr)};
   }
 
   // GET AI ALLOWANCE - frontend calls this to show remaining, but enforcement is in ai-ask
@@ -1389,7 +1389,7 @@ Plan: ${planDef.label}
     const planLabel = sub ? normalizePlanKey(sub.plan) : 'FREE';
     const planDef = PLANS[planLabel] || PLANS['FREE'];
     const dateStr = lagosDateStr();
-    const usage = await getAIUsage(user.email, dateStr);
+    const usage = await getAIUsageForDate(user.email, dateStr);
     const used = usage ? (usage.count||0) : 0;
     if(planDef.ai===0){
       return res.json({ok:true, plan: planDef.label, allowed:false, used, remaining:0, limit:0, unlimited:false, message:'AI Chat is available from DAILY HUSTLE and above. Upgrade your subscription to access match research, custom slips and AI assistance.'});
@@ -1583,7 +1583,7 @@ Plan: ${planDef.label}
       await releaseAIRequest(user.email,dateStr,requestId);
       return res.status(503).json({ok:false, error:'AI service unavailable. No response was generated and your AI allowance was restored. Check GEMINI_API_KEY / GROQ_API_KEY in Vercel. No mock response returned.'});
     }
-    const newUsage = await getAIUsage(user.email, dateStr);
+    const newUsage = await getAIUsageForDate(user.email, dateStr);
     const newUsed = newUsage ? (newUsage.count||0) : (reservation.used||0);
     return res.json({ok:true, response: aiResponse, answer: aiResponse, type, plan: planDef.label, used: newUsed, remaining: Math.max(0,quotaLimit-newUsed), limit: quotaLimit, unlimited: planDef.ai===-1, sources});
   }
