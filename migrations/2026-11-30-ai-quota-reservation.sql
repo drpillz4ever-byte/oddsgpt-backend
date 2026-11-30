@@ -85,7 +85,7 @@ BEGIN
   RETURNING public.ai_usage.count INTO v_used;
 
   INSERT INTO public.ai_requests(email, date, request_id, plan)
-  VALUES (lower(p_email), p_date::text, p_request_id, p_plan);
+  VALUES (lower(p_email), p_date, p_request_id, p_plan);
 
   RETURN QUERY SELECT true, v_used, false;
 END;
