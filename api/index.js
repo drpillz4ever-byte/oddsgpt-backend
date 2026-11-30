@@ -654,10 +654,16 @@ export default async function handler(req, res){
     if(authHeader!=='Bearer '+cronSecret) return res.status(401).json({ok:false,error:'Unauthorized'});
     if(!process.env.SUPABASE_URL||!process.env.SUPABASE_SERVICE_ROLE_KEY) return res.status(503).json({ok:false,error:'Supabase is not configured'});
     if(!process.env.API_FOOTBALL_KEY&&!process.env.API_BASKETBALL_KEY) return res.status(503).json({ok:false,error:'No sports provider keys are configured'});
-    const dates=Array.from({length:8},(_,i)=>watDatePlus(i));
+    const lookaheadRaw=Number.parseInt(process.env.FIXTURE_LOOKAHEAD_DAYS||'2',10);
+    const lookaheadDays=Number.isFinite(lookaheadRaw)?Math.min(8,Math.max(1,lookaheadRaw)):2;
+    const dates=Array.from({length:lookaheadDays},(_,i)=>watDatePlus(i));
     const results=[];
     for(const date of dates){
       for(const sport of ['football','basketball']){
+        if(sport==='basketball' && process.env.ENABLE_BASKETBALL_COLLECTION!=='true'){
+          results.push({date,sport,ok:false,skipped:true,reason:'Basketball collection is disabled until the API-Sports plan includes the current season. Set ENABLE_BASKETBALL_COLLECTION=true after upgrading and verifying provider access.'});
+          continue;
+        }
         const key=sport==='football'?process.env.API_FOOTBALL_KEY:process.env.API_BASKETBALL_KEY;
         if(!key){results.push({date,sport,ok:false,skipped:true,reason:'Provider key not configured'});continue;}
         try{
@@ -670,7 +676,9 @@ export default async function handler(req, res){
           const oddsByFixture=new Map();
           if(sport==='football'){
             // API-Football supports odds lookup by date, paginated at 10 entries per page.
-            for(let page=1;page<=20;page++){
+            const maxPagesRaw=Number.parseInt(process.env.FOOTBALL_ODDS_MAX_PAGES||'3',10);
+            const maxPages=Number.isFinite(maxPagesRaw)?Math.min(3,Math.max(1,maxPagesRaw)):3;
+            for(let page=1;page<=maxPages;page++){
               const oddsEntries=await fetchProviderFixtures('https://v3.football.api-sports.io/odds?date='+encodeURIComponent(date)+'&timezone=Africa%2FLagos&page='+page,key,'x-apisports-key');
               for(const item of flattenProviderOdds(oddsEntries,'football',collectedAt)){
                 if(!oddsByFixture.has(item.id)) oddsByFixture.set(item.id,[]);
@@ -719,7 +727,7 @@ export default async function handler(req, res){
     const failures=results.filter(x=>!x.ok&&!x.skipped).length;
     const successes=results.filter(x=>x.ok).length;
     return res.status(failures===results.length?502:200).json({
-      ok:failures===0,dates,summary:{successful:successes,failed:failures,skipped:results.filter(x=>x.skipped).length},
+      ok:failures===0,partial:results.some(x=>x.skipped),dates,summary:{successful:successes,failed:failures,skipped:results.filter(x=>x.skipped).length},
       results,oddsNote:'Fixture collection does not create bookmaker odds. Odds remain null until verified provider markets are collected.'
     });
   }
