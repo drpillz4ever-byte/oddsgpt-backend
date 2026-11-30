@@ -634,6 +634,51 @@ export default async function handler(req, res){
   }
   if(endpoint==='warmup'){ return res.json({ok:true, date:watToday()}); }
 
+  if(endpoint==='fixture-summary'){
+    const requestUrl=new URL(req.url||'/', 'https://oddsgpt.internal');
+    const query=req.query||Object.fromEntries(requestUrl.searchParams.entries());
+    const requestedDate=String(query.date||'');
+    const dates=requestedDate?[requestedDate]:[watToday(),watDatePlus(1)];
+    if(dates.some(date=>!/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(date))){
+      return res.status(400).json({ok:false,error:'date must be YYYY-MM-DD'});
+    }
+    const summary=[];
+    for(const date of dates){
+      for(const sport of ['football','basketball']){
+        const cached=await supaGetDetailed(`fixture_cache?date=eq.${date}&sport=eq.${sport}&select=fixture,provider_fixture_id,provider,collected_at`);
+        if(!cached.ok) return res.status(500).json({ok:false,error:'Could not read fixture cache',date,sport,details:cached.error});
+        const rows=Array.isArray(cached.data)?cached.data:[];
+        const fixtures=rows.map(row=>row.fixture||{});
+        const bookmakerSet=new Set();
+        const sourceSet=new Set();
+        let marketCount=0;
+        let fixturesWithOdds=0;
+        let staleOrMissingOdds=0;
+        for(const fixture of fixtures){
+          const markets=Array.isArray(fixture.markets)?fixture.markets:[];
+          if(markets.length) fixturesWithOdds++;
+          else staleOrMissingOdds++;
+          marketCount+=markets.length;
+          for(const market of markets){
+            if(market.bookmaker) bookmakerSet.add(String(market.bookmaker));
+            if(market.odds_source) sourceSet.add(String(market.odds_source));
+          }
+        }
+        summary.push({
+          date,sport,fixtureCount:fixtures.length,fixturesWithOdds,
+          fixturesWithoutOdds:staleOrMissingOdds,marketCount,
+          bookmakerCount:bookmakerSet.size,bookmakers:[...bookmakerSet].sort(),
+          oddsSources:[...sourceSet].sort(),
+          sample:fixtures.slice(0,3).map(f=>({
+            fixtureId:f.provider_fixture_id,home:f.home,away:f.away,
+            kickoff:f.kickoff,marketCount:Array.isArray(f.markets)?f.markets.length:0
+          }))
+        });
+      }
+    }
+    return res.json({ok:true,source:'supabase-cache',dates,summary});
+  }
+
   if(endpoint==='cached-fixtures'){
     const requestUrl=new URL(req.url||'/', 'https://oddsgpt.internal');
     const query=req.query||Object.fromEntries(requestUrl.searchParams.entries());
