@@ -1874,17 +1874,18 @@ Plan: ${planDef.label}
       if(method!=='POST') return res.status(405).json({ok:false,error:'POST required'});
       const today=watBusinessDay();
       const pool=await fetchPoolForDate(today);
-      const candidates=(pool||[]).filter(isFixtureValid).filter(g=>{
-        const odd=Number(g.odd||g.odds);
+      // FREE publication must use the same traceability gate as SAFE and paid slips.
+      const candidates=(pool||[]).filter(isFixtureValid).filter(isVerifiedOddsSelection).filter(g=>{
+        const odd=Number(g.odd??g.odds);
         return Number.isFinite(odd)&&odd>=1.50&&odd<=2.00;
       });
-      if(!candidates.length) return res.status(409).json({ok:false,error:'No real fixture with verified odds between 1.50 and 2.00 is available. No odds were invented.'});
-      const pick=candidates[0], odd=Number(pick.odd||pick.odds);
-      const games=[{...pick,odd,market:pick.market||pick.selection||'Market supplied by odds feed'}];
+      if(!candidates.length) return res.status(409).json({ok:false,error:'No real fixture with complete verified odds (market, bookmaker, source and timestamp) between 1.50 and 2.00 is available. Nothing was published.'});
+      const pick=candidates[0], odd=Number(pick.odd??pick.odds);
+      const games=[{...pick,odd,market:String(pick.market||pick.selection).trim(),bookmaker:String(pick.bookmaker).trim()}];
       const existing=await supaGet(`daily_slips?date=eq.${today}&select=*&limit=1`);
       let saved;
-      if(existing&&existing.length) saved=await supaFetch(`daily_slips?date=eq.${today}`,{method:'PATCH',body:{games,combined:odd,bookmaker:pick.bookmaker||'Odds feed',selected_at:new Date().toISOString()}});
-      else saved=await supaFetch('daily_slips',{method:'POST',body:{date:today,games,combined:odd,bookmaker:pick.bookmaker||'Odds feed',selected_at:new Date().toISOString()}});
+      if(existing&&existing.length) saved=await supaFetch(`daily_slips?date=eq.${today}`,{method:'PATCH',body:{games,combined:odd,bookmaker:pick.bookmaker,selected_at:new Date().toISOString()}});
+      else saved=await supaFetch('daily_slips',{method:'POST',body:{date:today,games,combined:odd,bookmaker:pick.bookmaker,selected_at:new Date().toISOString()}});
       if(!saved.ok) return res.status(500).json({ok:false,error:'Could not publish generated FREE selection: '+saved.error});
       await audit('generate_free_slip','daily_slip',today,{match:pick.home+' vs '+pick.away,odd});
       return res.json({ok:true,date:today,games,combined:odd,message:'Published one FREE selection using a real fixture and supplied odds.'});
