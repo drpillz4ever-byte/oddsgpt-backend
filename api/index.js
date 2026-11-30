@@ -240,8 +240,18 @@ function flattenProviderOdds(entries, sport, collectedAt){
   }
   return out;
 }
-async function fetchProviderFixtures(url, key, header){
+async function fetchProviderFixtures(url, key, header, usage=null){
   const r=await fetch(url,{method:'GET',headers:{[header]:key}});
+  if(Array.isArray(usage)){
+    let host='sports provider'; try{host=new URL(url).hostname;}catch(e){}
+    usage.push({
+      provider:host,
+      dailyLimit:r.headers.get('x-ratelimit-requests-limit'),
+      dailyRemaining:r.headers.get('x-ratelimit-requests-remaining'),
+      minuteLimit:r.headers.get('x-ratelimit-limit'),
+      minuteRemaining:r.headers.get('x-ratelimit-remaining')
+    });
+  }
   const raw=await r.text();
   let data;
   try{data=raw?JSON.parse(raw):{};}
@@ -711,6 +721,7 @@ export default async function handler(req, res){
     const lookaheadDays=Number.isFinite(lookaheadRaw)?Math.min(8,Math.max(1,lookaheadRaw)):2;
     const dates=Array.from({length:lookaheadDays},(_,i)=>watDatePlus(i));
     const results=[];
+    const providerUsage=[];
     for(const date of dates){
       for(const sport of ['football','basketball']){
         if(sport==='basketball' && process.env.ENABLE_BASKETBALL_COLLECTION!=='true'){
@@ -721,8 +732,8 @@ export default async function handler(req, res){
         if(!key){results.push({date,sport,ok:false,skipped:true,reason:'Provider key not configured'});continue;}
         try{
           const fixtures=sport==='football'
-            ? await fetchProviderFixtures('https://v3.football.api-sports.io/fixtures?date='+encodeURIComponent(date),key,'x-apisports-key')
-            : await fetchProviderFixtures('https://v1.basketball.api-sports.io/games?date='+encodeURIComponent(date)+'&timezone=Africa%2FLagos',key,'x-apisports-key');
+            ? await fetchProviderFixtures('https://v3.football.api-sports.io/fixtures?date='+encodeURIComponent(date),key,'x-apisports-key',providerUsage)
+            : await fetchProviderFixtures('https://v1.basketball.api-sports.io/games?date='+encodeURIComponent(date)+'&timezone=Africa%2FLagos',key,'x-apisports-key',providerUsage);
           const normalized=fixtures.map(sport==='football'?normalizeFootballFixture:normalizeBasketballFixture)
             .filter(x=>x.provider_fixture_id&&x.home&&x.away);
           const collectedAt=new Date().toISOString();
@@ -732,7 +743,7 @@ export default async function handler(req, res){
             const maxPagesRaw=Number.parseInt(process.env.FOOTBALL_ODDS_MAX_PAGES||'3',10);
             const maxPages=Number.isFinite(maxPagesRaw)?Math.min(3,Math.max(1,maxPagesRaw)):3;
             for(let page=1;page<=maxPages;page++){
-              const oddsEntries=await fetchProviderFixtures('https://v3.football.api-sports.io/odds?date='+encodeURIComponent(date)+'&timezone=Africa%2FLagos&page='+page,key,'x-apisports-key');
+              const oddsEntries=await fetchProviderFixtures('https://v3.football.api-sports.io/odds?date='+encodeURIComponent(date)+'&timezone=Africa%2FLagos&page='+page,key,'x-apisports-key',providerUsage);
               for(const item of flattenProviderOdds(oddsEntries,'football',collectedAt)){
                 if(!oddsByFixture.has(item.id)) oddsByFixture.set(item.id,[]);
                 oddsByFixture.get(item.id).push(item);
@@ -743,7 +754,7 @@ export default async function handler(req, res){
             // Basketball odds are queried by league + season to avoid one request per game.
             const leagueSeasons=[...new Map(normalized.filter(f=>f.league_id&&f.season).map(f=>[String(f.league_id)+'|'+String(f.season),{league:f.league_id,season:f.season}])).values()];
             for(const ls of leagueSeasons){
-              const oddsEntries=await fetchProviderFixtures('https://v1.basketball.api-sports.io/odds?league='+encodeURIComponent(ls.league)+'&season='+encodeURIComponent(ls.season),key,'x-apisports-key');
+              const oddsEntries=await fetchProviderFixtures('https://v1.basketball.api-sports.io/odds?league='+encodeURIComponent(ls.league)+'&season='+encodeURIComponent(ls.season),key,'x-apisports-key',providerUsage);
               for(const item of flattenProviderOdds(oddsEntries,'basketball',collectedAt)){
                 if(!oddsByFixture.has(item.id)) oddsByFixture.set(item.id,[]);
                 oddsByFixture.get(item.id).push(item);
@@ -810,7 +821,7 @@ export default async function handler(req, res){
     const successes=results.filter(x=>x.ok).length;
     return res.status(failures===results.length?502:200).json({
       ok:failures===0,partial:results.some(x=>x.skipped),dates,summary:{successful:successes,failed:failures,skipped:results.filter(x=>x.skipped).length},
-      results,oddsNote:'Fixture collection does not create bookmaker odds. Odds remain null until verified provider markets are collected.'
+      results,providerUsage,oddsNote:'Fixture collection does not create bookmaker odds. Odds remain null until verified provider markets are collected.'
     });
   }
 
