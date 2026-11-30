@@ -325,6 +325,8 @@ function isVerifiedOddsSelection(g){
   if(!String(g.odds_source||g.odds_provider||'').trim()) return false;
   const updated=g.odds_updated_at||g.odds_timestamp;
   if(!updated||!Number.isFinite(Date.parse(updated))) return false;
+  // Cached odds retained after a refresh miss are diagnostic only, never slip-eligible.
+  if(g.odds_stale===true) return false;
   return true;
 }
 function calculateCombinedOdds(games){
@@ -653,11 +655,16 @@ export default async function handler(req, res){
         const sourceSet=new Set();
         let marketCount=0;
         let fixturesWithOdds=0;
+        let fixturesWithFreshOdds=0;
+        let fixturesWithStaleOdds=0;
         let staleOrMissingOdds=0;
         for(const fixture of fixtures){
           const markets=Array.isArray(fixture.markets)?fixture.markets:[];
-          if(markets.length) fixturesWithOdds++;
-          else staleOrMissingOdds++;
+          if(markets.length){
+            fixturesWithOdds++;
+            if(fixture.odds_stale===true) fixturesWithStaleOdds++;
+            else fixturesWithFreshOdds++;
+          } else staleOrMissingOdds++;
           marketCount+=markets.length;
           for(const market of markets){
             if(market.bookmaker) bookmakerSet.add(String(market.bookmaker));
@@ -666,6 +673,7 @@ export default async function handler(req, res){
         }
         summary.push({
           date,sport,fixtureCount:fixtures.length,fixturesWithOdds,
+          fixturesWithFreshOdds,fixturesWithStaleOdds,
           fixturesWithoutOdds:staleOrMissingOdds,marketCount,
           bookmakerCount:bookmakerSet.size,bookmakers:[...bookmakerSet].sort(),
           oddsSources:[...sourceSet].sort(),
@@ -750,6 +758,30 @@ export default async function handler(req, res){
               fixture.odd=markets[0].odd; fixture.market=markets[0].market;
               fixture.bookmaker=markets[0].bookmaker; fixture.odds_source=markets[0].odds_source;
               fixture.odds_updated_at=markets[0].odds_updated_at;
+            }
+          }
+          // Preserve previously collected odds when today's limited free-plan odds pages
+          // do not include a fixture. Mark them stale so they remain visible for diagnosis
+          // but can never be selected for a published slip.
+          const existingResult=await supaGetDetailed(`fixture_cache?date=eq.${date}&sport=eq.${sport}&select=fixture,provider_fixture_id`);
+          if(!existingResult.ok) throw new Error('Could not read existing fixture cache before refresh: '+existingResult.error);
+          const existingById=new Map((Array.isArray(existingResult.data)?existingResult.data:[])
+            .map(row=>[String(row.provider_fixture_id),row.fixture||{}]));
+          for(const fixture of normalized){
+            const previous=existingById.get(String(fixture.provider_fixture_id));
+            const freshMarkets=Array.isArray(fixture.markets)?fixture.markets:[];
+            const previousMarkets=Array.isArray(previous?.markets)?previous.markets:[];
+            if(freshMarkets.length){
+              fixture.odds_stale=false;
+            } else if(previousMarkets.length){
+              fixture.markets=previousMarkets.map(m=>({...m,odds_stale:true}));
+              fixture.odds=previous.odds??previousMarkets[0].odd??null;
+              fixture.odd=previous.odd??previousMarkets[0].odd??null;
+              fixture.market=previous.market??previousMarkets[0].market??null;
+              fixture.bookmaker=previous.bookmaker??previousMarkets[0].bookmaker??null;
+              fixture.odds_source=previous.odds_source??previousMarkets[0].odds_source??null;
+              fixture.odds_updated_at=previous.odds_updated_at??previousMarkets[0].odds_updated_at??null;
+              fixture.odds_stale=true;
             }
           }
           const rows=normalized.map(f=>({date,sport,provider:f.provider,provider_fixture_id:f.provider_fixture_id,fixture:f,collected_at:collectedAt}));
