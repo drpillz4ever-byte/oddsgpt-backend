@@ -28,17 +28,17 @@ The application currently uses the `endpoint` query parameter for its API routes
 
 ## Scheduled collection
 
-The Vercel cron calls `/api/index?endpoint=collect-fixtures` at `0 10 * * *` (10:00 UTC / 11:00 AM Africa/Lagos). The repair branch now contains an authenticated collector for the next eight calendar dates (today plus seven days):
+The Vercel cron calls `/api/index?endpoint=collect-fixtures` at `0 10 * * *` (10:00 UTC / 11:00 AM Africa/Lagos). The repair branch contains an authenticated collector. It defaults to the next two calendar dates (today and tomorrow); `FIXTURE_LOOKAHEAD_DAYS` can be set from 1 to 8 to extend the window:
 
 - Football: API-Football `GET /fixtures?date=YYYY-MM-DD`.
-- Basketball: API-Sports Basketball `GET /games?date=YYYY-MM-DD&timezone=Africa/Lagos`.
+- Basketball: API-Sports Basketball `GET /games?date=YYYY-MM-DD&timezone=Africa/Lagos`. This path is intentionally skipped unless `ENABLE_BASKETBALL_COLLECTION=true`; verify the existing API-Sports plan supports the current season before enabling it.
 - Both use the existing `API_FOOTBALL_KEY` / `API_BASKETBALL_KEY` and `x-apisports-key` header.
 - Fixtures are normalized and upserted into the additive `fixture_cache` table using provider fixture IDs. A failed provider request does not delete or overwrite previously cached dates.
 - Bookmaker markets are collected from the providers' odds endpoints when available: API-Football `/odds?date=...` (paginated) and API-Sports Basketball `/odds?league=...&season=...`. Each returned price is stored with its market, bookmaker, source and provider update time (or the collection timestamp when the provider omits one). Fixtures without returned prices remain with `odds: null` and empty markets; no odds are fabricated.
 
 Before testing the cron on a preview deployment:
 
-1. Apply `migrations/2026-11-29-fixture-cache.sql` to the preview Supabase database (or review and apply it as an additive migration to the intended database). It creates only `fixture_cache`; it does not alter customer, payment, or subscription records.
+1. Apply `migrations/2026-11-29-fixture-cache.sql` to a separate Preview Supabase database before running the collector. It creates only `fixture_cache`; it does not alter customer, payment, or subscription records. Do not run it against Production as a substitute for Preview testing.
 2. Set a strong `CRON_SECRET` in Vercel Preview and Production environments. Vercel sends this as `Authorization: Bearer <CRON_SECRET>` for cron requests.
 3. Verify provider keys and database access using the preview deployment, then invoke the collector and inspect the returned per-date/per-sport counts.
 4. Do not rely on the schedule until a successful preview run confirms fixture rows and bookmaker market rows are written, provider quotas are sufficient, and repeated runs upsert without duplicates.
