@@ -249,10 +249,11 @@ async function fetchProviderFixtures(url, key, header){
   const host=(()=>{try{return new URL(url).hostname;}catch(e){return 'sports provider';}})();
   const safeMessage=(value)=>{
     let message=typeof value==='string'?value:JSON.stringify(value);
-    message=String(message||'Unknown provider error')
-      .replaceAll(String(key||''),'[redacted]')
-      .replace(/Bearer\\s+\\S+/gi,'Bearer [redacted]')
-      .replace(/(api[-_ ]?key|token|authorization)(["'\\s:=]+)[^,"'}\\s]+/gi,'$1$2[redacted]')
+    message=String(message||'Unknown provider error');
+    if(key) message=message.replaceAll(String(key),'[redacted]');
+    message=message
+      .replace(/Bearer\s+\S+/gi,'Bearer [redacted]')
+      .replace(/(api[-_ ]?key|token|authorization)(["'\s:=]+)[^,"'}\s]+/gi,'$1$2[redacted]')
       .slice(0,400);
     return message;
   };
