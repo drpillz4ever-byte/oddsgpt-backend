@@ -33,3 +33,10 @@ for (const [label,patch] of [
     assert.equal(isVerifiedOddsSelection({...valid,...patch}),false);
   });
 }
+
+
+test('uses a currently supported Gemini Flash model in every AI path',()=>{
+  assert.equal(source.includes('gemini-1.5-flash'),false,'retired Gemini 1.5 Flash must not be called');
+  const modelCalls=source.match(/models\/gemini-3\.8-flash:generateContent/g)||[];
+  assert.ok(modelCalls.length>=2,'both Gemini request paths must use Gemini 3.8 Flash');
+});
