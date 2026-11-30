@@ -55,12 +55,12 @@ BEGIN
   IF EXISTS (
     SELECT 1 FROM public.ai_requests r
     WHERE lower(r.email) = lower(p_email)
-      AND r.date = p_date
+      AND r.date::text = p_date::text
       AND r.request_id = p_request_id
   ) THEN
     SELECT COALESCE(u.count, 0) INTO v_used
     FROM public.ai_usage u
-    WHERE lower(u.email) = lower(p_email) AND u.date = p_date;
+    WHERE lower(u.email) = lower(p_email) AND u.date::text = p_date::text;
     RETURN QUERY SELECT false, COALESCE(v_used, 0), true;
     RETURN;
   END IF;
@@ -77,7 +77,7 @@ BEGIN
   END IF;
 
   INSERT INTO public.ai_usage(email, date, count, plan, updated_at)
-  VALUES (lower(p_email), p_date, v_used + 1, p_plan, now())
+  VALUES (lower(p_email), p_date::text, v_used + 1, p_plan, now())
   ON CONFLICT (lower(email), date)
   DO UPDATE SET count = public.ai_usage.count + 1,
                 plan = EXCLUDED.plan,
@@ -85,7 +85,7 @@ BEGIN
   RETURNING public.ai_usage.count INTO v_used;
 
   INSERT INTO public.ai_requests(email, date, request_id, plan)
-  VALUES (lower(p_email), p_date, p_request_id, p_plan);
+  VALUES (lower(p_email), p_date::text, p_request_id, p_plan);
 
   RETURN QUERY SELECT true, v_used, false;
 END;
@@ -116,7 +116,7 @@ BEGIN
 
   DELETE FROM public.ai_requests
   WHERE lower(email) = lower(p_email)
-    AND date = p_date
+    AND date::text = p_date::text
     AND request_id = p_request_id
   RETURNING id INTO v_deleted_id;
 
