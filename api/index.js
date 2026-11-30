@@ -452,14 +452,16 @@ async function getActiveSubscription(email){
 async function getAIUsage(email){
   const today=watBusinessDay();
   const empty={email, date:today, count:0, last_hash:''};
-  try{
-    const rows=await supaGet(`ai_usage?email=eq.${encodeURIComponent(email)}&date=eq.${today}&select=*&limit=1`);
-    const row=Array.isArray(rows)&&rows.length ? rows[0] : null;
-    return row && typeof row==='object' ? {...empty,...row,count:Number(row.count)||0} : empty;
-  }catch(e){
-    console.error('AI usage lookup failed; using safe zero-usage fallback:',e.message);
-    return empty;
+  // Fail closed: a database outage must never be interpreted as zero AI usage.
+  // An empty successful query means no usage row; a failed query is an error.
+  const result=await supaGetDetailed(`ai_usage?email=eq.${encodeURIComponent(email)}&date=eq.${today}&select=*&limit=1`);
+  if(!result.ok){
+    console.error('AI usage lookup failed; blocking AI until usage can be verified:',result.error);
+    throw new Error('AI usage could not be verified. Please try again shortly.');
   }
+  const rows=Array.isArray(result.data)?result.data:[];
+  const row=rows.length?rows[0]:null;
+  return row && typeof row==='object' ? {...empty,...row,count:Number(row.count)||0} : empty;
 }
 async function incrementAIUsage(email, plan, qHash, answer){
   const today=watToday();
