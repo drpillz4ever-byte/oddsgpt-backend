@@ -3,7 +3,7 @@
 
 // V200 BUSINESS RULES - Exact spec
 // FREE: 1 shared slip, 1.50-2.00, no AI
-// BANGER: 1 slip/day, max 20 picks, 1.00-100.00, no AI
+// BANGER: 1 slip/day, max 10 picks, 1.00-100.00, no AI
 // QUICK WIN: 2 slips/day, 1 SAFE 2.00-3.00 + 1 1.00-100.00, max 10/slip, no AI
 // DAILY HUSTLE: 3 slips/day, 1 SAFE 2-3 + 2 1-100, max 15/slip, 1 AI/day
 // TRY AM: 3 slips/day, 1 SAFE + 2, max 20/slip, 2 AI/day
@@ -12,7 +12,7 @@
 // SAFE: max 7 selections, counts toward daily allowance
 const PLANS = {
   FREE: { price: 0, days: 1, total: 1, perDay: 1, max: 1, maxSafe: 0, hasSAFE: false, ai: 0, label: "FREE", oddsMin: 1.50, oddsMax: 2.00, safeOddsMin: null, safeOddsMax: null },
-  BANGER: { price: 100, days: 1, total: 1, perDay: 1, max: 20, maxSafe: 0, hasSAFE: false, ai: 0, label: "BANGER", oddsMin: 1.00, oddsMax: 100.00, display: "ONE BANGER BET — BIG ODDS OPPORTUNITY" },
+  BANGER: { price: 100, days: 1, total: 1, perDay: 1, max: 10, maxSafe: 0, hasSAFE: false, ai: 0, label: "BANGER", oddsMin: 1.00, oddsMax: 100.00, display: "ONE BANGER BET — BIG ODDS OPPORTUNITY" },
   QUICK: { price: 200, days: 1, total: 2, perDay: 2, max: 10, maxSafe: 7, hasSAFE: true, ai: 0, label: "QUICK WIN", oddsMin: 1.00, oddsMax: 100.00, safeOddsMin: 2.00, safeOddsMax: 3.00 },
   "QUICK WIN": { price: 200, days: 1, total: 2, perDay: 2, max: 10, maxSafe: 7, hasSAFE: true, ai: 0, label: "QUICK WIN", oddsMin: 1.00, oddsMax: 100.00, safeOddsMin: 2.00, safeOddsMax: 3.00 },
   DAILY: { price: 300, days: 1, total: 3, perDay: 3, max: 15, maxSafe: 7, hasSAFE: true, ai: 1, label: "DAILY HUSTLE", oddsMin: 1.00, oddsMax: 100.00, safeOddsMin: 2.00, safeOddsMax: 3.00 },
@@ -435,7 +435,7 @@ function generateAdditionalSlip(candidates, maxLegs, targetRange){
   return {games:selected, combined, bookmaker:selected[0].bookmaker};
 }
 function generateBangerSlip(candidates){
-  return generateAdditionalSlip(candidates, 20, {min:1, max:100});
+  return generateAdditionalSlip(candidates, 10, {min:1, max:100});
 }
 
 // Subscription helpers
