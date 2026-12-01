@@ -38,12 +38,12 @@ The Vercel cron calls `/api/index?endpoint=collect-fixtures` at `0 10 * * *` (10
 
 Before testing the cron on a preview deployment:
 
-1. Apply `migrations/2026-11-29-fixture-cache.sql` to a separate Preview Supabase database before running the collector. It creates only `fixture_cache`; it does not alter customer, payment, or subscription records. Do not run it against Production as a substitute for Preview testing.
+1. Apply `migrations/2026-11-29-fixture-cache.sql` and `migrations/2026-12-01-daily-slips.sql` to a separate Preview Supabase database before testing collection/publication. These are additive tables and do not alter customer, payment, or subscription records. Do not run them against Production as a substitute for Preview testing.
 2. Set a strong `CRON_SECRET` in Vercel Preview and Production environments. Vercel sends this as `Authorization: Bearer <CRON_SECRET>` for cron requests.
 3. Verify provider keys and database access using the preview deployment, then invoke the collector and inspect the returned per-date/per-sport counts.
 4. Do not rely on the schedule until a successful preview run confirms fixture rows and bookmaker market rows are written, provider quotas are sufficient, and repeated runs upsert without duplicates.
 
-The current daily collection schedule is 11:00 WAT. FREE/SAFE publication and daily quota reset remain a separate 11:10 WAT workflow and are not implemented by this cron.
+The current daily collection schedule is 11:00 WAT. Shared FREE-slip publication runs at 11:10 WAT (10:10 UTC), ten minutes after fixture collection. The publisher checks for an existing daily record first and publishes only a current selection with a fixture ID, decimal odds, market, bookmaker, odds source, and valid update timestamp. If no complete verified selection is available, it returns a non-success result and publishes nothing; it never fabricates odds. Daily subscription quota reset remains a separate workflow.
 
 ## Environment variables
 
