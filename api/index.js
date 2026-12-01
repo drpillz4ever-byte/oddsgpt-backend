@@ -673,7 +673,7 @@ async function restoreVerifiedPaymentSubscription(email,userId){
 export default async function handler(req, res){
   res.setHeader('Access-Control-Allow-Origin','*');
   res.setHeader('Access-Control-Allow-Methods','GET,POST,OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers','Content-Type, Authorization');
+  res.setHeader('Access-Control-Allow-Headers','Content-Type, Authorization, X-Refresh-Token');
   if(req.method==='OPTIONS') return res.status(200).end();
   let endpoint = (req.query && req.query.endpoint) || (req.url && new URL(req.url, 'https://example.com').searchParams.get('endpoint')) || '';
   const method = req.method||'GET';
@@ -1203,7 +1203,7 @@ Plan: ${planDef.label}
 
   // PAYSTACK INIT - with Payment Details modal support
   if(endpoint==='paystack-init'){
-    const user=await getUser(req);
+    const user=await getUser(req,body?.refresh_token);
     if(!user) return res.status(401).json({ok:false, error:'Login first'});
     let b=body;
     const planRaw=b.plan||b.planName||'BANGER';
@@ -1232,7 +1232,7 @@ Plan: ${planDef.label}
 
   // PAYSTACK VERIFY - server-side verification, amount check, currency, duplicate protection
   if(endpoint==='paystack-verify'){
-    const user=await getUser(req);
+    const user=await getUser(req,body?.refresh_token);
     if(!user) return res.status(401).json({ok:false, error:'Login first'});
     const reference=(body.reference||body.ref||'').toString().trim();
     if(!reference) return res.status(400).json({ok:false, error:'Reference required'});
