@@ -290,14 +290,18 @@ async function fetchPoolForDate(dateStr){
   if(pools && pools.length && pools[0].candidates){
     let cand=pools[0].candidates;
     if(typeof cand==='string'){ try{ cand=JSON.parse(cand);}catch(e){} }
-    if(Array.isArray(cand) && cand.length && cand.some(isVerifiedOddsSelection)) return cand;
+    // A pool containing merely traceable odds is not necessarily publishable:
+    // it may contain started fixtures or prices older than the six-hour freshness window.
+    // If it has no currently eligible selection, continue to the fresher fixture cache.
+    if(Array.isArray(cand) && cand.length && cand.some(isUpcomingVerifiedSelection)) return cand;
   }
   // Try games_pool legacy
   const gp = await supaGet(`games_pool?date=eq.${dateStr}&select=*&limit=1`);
   if(gp && gp.length && gp[0].candidates){
     let cand=gp[0].candidates;
     if(typeof cand==='string'){ try{ cand=JSON.parse(cand);}catch(e){} }
-    if(Array.isArray(cand) && cand.length) return cand;
+    // Do not let an old legacy pool block the current fixture cache.
+    if(Array.isArray(cand) && cand.length && cand.some(isUpcomingVerifiedSelection)) return cand;
   }
   // Read the scheduled collector cache before making any provider request.
   const cached=await supaGet(`fixture_cache?date=eq.${dateStr}&sport=eq.football&select=fixture&order=collected_at.asc`);
