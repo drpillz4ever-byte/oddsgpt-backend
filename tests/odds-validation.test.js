@@ -74,8 +74,8 @@ test('scheduled FREE publication is protected by CRON_SECRET and requires comple
 
 test('Vercel schedules FREE publication after fixture collection',()=>{
   const config=JSON.parse(readFileSync(new URL('../vercel.json',import.meta.url),'utf8'));
-  assert.ok(config.crons.some(c=>c.path.includes('collect-fixtures')&&c.schedule==='0 10 * * *'));
-  assert.ok(config.crons.some(c=>c.path.includes('publish-free-slip')&&c.schedule==='10 10 * * *'));
+  assert.ok(config.crons.some(c=>c.path.includes('collect-fixtures')&&c.schedule==='0 8 * * *'));
+  assert.ok(config.crons.some(c=>c.path.includes('publish-free-slip')&&c.schedule==='0 11 * * *'));
 });
 
 
