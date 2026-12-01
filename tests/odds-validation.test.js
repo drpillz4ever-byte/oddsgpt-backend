@@ -77,3 +77,16 @@ test('Vercel schedules FREE publication after fixture collection',()=>{
   assert.ok(config.crons.some(c=>c.path.includes('collect-fixtures')&&c.schedule==='0 10 * * *'));
   assert.ok(config.crons.some(c=>c.path.includes('publish-free-slip')&&c.schedule==='10 10 * * *'));
 });
+
+
+test('FREE slip eligibility requires a future kickoff and odds refreshed within six hours',()=>{
+  const helperMatch=source.match(/function isUpcomingVerifiedSelection\(g, now=Date\.now\(\)\)\s*\{[\s\S]*?\n\}/);
+  assert.ok(helperMatch,'isUpcomingVerifiedSelection must be defined');
+  const isUpcoming=new Function('isFixtureValid','isVerifiedOddsSelection',`${helperMatch[0]}; return isUpcomingVerifiedSelection;`)(()=>true,()=>true);
+  const now=Date.parse('2026-12-01T14:00:00.000Z');
+  const base={time:'2026-12-01T17:00:00.000Z',status:'NS',odds_updated_at:'2026-12-01T13:30:00.000Z'};
+  assert.equal(isUpcoming(base,now),true);
+  assert.equal(isUpcoming({...base,time:'2026-12-01T13:00:00.000Z'},now),false);
+  assert.equal(isUpcoming({...base,odds_updated_at:'2026-12-01T07:00:00.000Z'},now),false);
+  assert.equal(isUpcoming({...base,status:'1H'},now),false);
+});
