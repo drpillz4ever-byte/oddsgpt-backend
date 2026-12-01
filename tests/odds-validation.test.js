@@ -46,7 +46,7 @@ test('FREE auto-publication rejects selections without complete odds provenance'
   const end=source.indexOf("if(endpoint==='admin-clear-pool')",start);
   assert.ok(start>=0&&end>start,'admin-generate route must exist');
   const route=source.slice(start,end);
-  assert.match(route,/filter\\(isUpcomingVerifiedSelection\\)/,'FREE auto-publication must apply the upcoming-fixture and odds provenance validator');
+  assert.ok(route.includes('.filter(isUpcomingVerifiedSelection)'), 'FREE auto-publication must apply the upcoming-fixture and odds provenance validator');
   assert.match(route,/bookmaker:pick\.bookmaker/,'FREE publication must retain the real bookmaker');
   assert.doesNotMatch(route,/Market supplied by odds feed|Odds feed/,'FREE publication must not invent market or bookmaker metadata');
 });
@@ -67,7 +67,7 @@ test('scheduled FREE publication is protected by CRON_SECRET and requires comple
   assert.ok(start>=0&&end>start,'scheduled FREE publication route must exist');
   const route=source.slice(start,end);
   assert.match(route,/CRON_SECRET/);
-  assert.match(route,/filter\\(isUpcomingVerifiedSelection\\)/);
+  assert.ok(route.includes('.filter(isUpcomingVerifiedSelection)'), 'scheduled publisher must apply upcoming-fixture and odds provenance validation');
   assert.match(route,/alreadyPublished/);
   assert.match(route,/Nothing was published/);
 });
