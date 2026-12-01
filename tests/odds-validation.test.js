@@ -90,3 +90,14 @@ test('FREE slip eligibility requires a future kickoff and odds refreshed within 
   assert.equal(isUpcoming({...base,odds_updated_at:'2026-12-01T07:00:00.000Z'},now),false);
   assert.equal(isUpcoming({...base,status:'1H'},now),false);
 });
+
+
+test('stale or started legacy pools do not block fallback to the current fixture cache',()=>{
+  const start=source.indexOf('async function fetchPoolForDate');
+  const end=source.indexOf('function isVerifiedOddsSelection',start);
+  assert.ok(start>=0&&end>start,'fetchPoolForDate must exist');
+  const poolLoader=source.slice(start,end);
+  assert.match(poolLoader,/cand\.some\(isUpcomingVerifiedSelection\)/,'primary pools must contain a currently eligible selection before short-circuiting');
+  assert.match(poolLoader,/games_pool[\s\S]*?cand\.some\(isUpcomingVerifiedSelection\)/,'legacy games_pool must not block cache fallback with stale or started fixtures');
+  assert.match(poolLoader,/fixture_cache/,'fixture cache must remain the next fallback source');
+});
