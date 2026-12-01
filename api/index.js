@@ -343,6 +343,17 @@ function isVerifiedOddsSelection(g){
   if(g.odds_stale===true) return false;
   return true;
 }
+function isUpcomingVerifiedSelection(g, now=Date.now()){
+  if(!isFixtureValid(g)||!isVerifiedOddsSelection(g)) return false;
+  const kickoff=Date.parse(g.time||g.kickoff||g.date||'');
+  if(!Number.isFinite(kickoff)||kickoff<=now) return false;
+  const status=String(g.status||'').trim().toUpperCase();
+  if(status && !['NS','TBD','NOT STARTED','SCHEDULED'].includes(status)) return false;
+  const updated=Date.parse(g.odds_updated_at||g.odds_timestamp||'');
+  const maxAgeMs=6*60*60*1000;
+  if(!Number.isFinite(updated)||updated>now+5*60*1000||now-updated>maxAgeMs) return false;
+  return true;
+}
 function calculateCombinedOdds(games){
   let total=1;
   for(const g of games){
@@ -878,7 +889,7 @@ export default async function handler(req, res){
       return res.json({ok:true,date:today,alreadyPublished:true,message:'Today’s shared FREE selection is already published.'});
     }
     const pool=await fetchPoolForDate(today);
-    const candidates=(pool||[]).filter(isFixtureValid).filter(isVerifiedOddsSelection).filter(g=>{
+    const candidates=(pool||[]).filter(isUpcomingVerifiedSelection).filter(g=>{
       const odd=Number(g.odd??g.odds);
       return Number.isFinite(odd)&&odd>=1.50&&odd<=2.00;
     });
@@ -1906,7 +1917,7 @@ Plan: ${planDef.label}
       const today=watBusinessDay();
       const pool=await fetchPoolForDate(today);
       // FREE publication must use the same traceability gate as SAFE and paid slips.
-      const candidates=(pool||[]).filter(isFixtureValid).filter(isVerifiedOddsSelection).filter(g=>{
+      const candidates=(pool||[]).filter(isUpcomingVerifiedSelection).filter(g=>{
         const odd=Number(g.odd??g.odds);
         return Number.isFinite(odd)&&odd>=1.50&&odd<=2.00;
       });
