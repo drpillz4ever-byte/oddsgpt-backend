@@ -144,18 +144,37 @@ async function releaseAIRequest(email, dateStr, requestId){
   if(!r.ok) console.error('Could not release failed AI reservation:',r.error);
 }
 
-async function getUser(req){
+async function getUser(req, suppliedRefreshToken){
   try{
-    const auth = (req.headers && (req.headers.authorization || req.headers.Authorization)) || '';
-    const token = auth.replace('Bearer ','').trim();
-    if(!token) return null;
-    if(!process.env.SUPABASE_URL || !process.env.SUPABASE_ANON_KEY) return null;
-    const r = await fetch(process.env.SUPABASE_URL+'/auth/v1/user',{method:'GET', headers:{apikey:process.env.SUPABASE_ANON_KEY, Authorization:'Bearer '+token}});
-    if(!r.ok) return null;
-    const j=await r.json();
-    if(!j||!j.email) return null;
-    return {email:j.email.toLowerCase(), id:j.id, user_id:j.id};
-  }catch(e){ return null; }
+    const auth=(req.headers&&(req.headers.authorization||req.headers.Authorization))||'';
+    let token=auth.replace(/^Bearer\\s+/i,'').trim();
+    let refreshToken=(suppliedRefreshToken||req.headers?.['x-refresh-token']||req.headers?.['X-Refresh-Token']||'').toString().trim();
+    if(!process.env.SUPABASE_URL||!process.env.SUPABASE_ANON_KEY)return null;
+    const resolveUser=async(accessToken)=>{
+      if(!accessToken)return null;
+      const r=await fetch(process.env.SUPABASE_URL+'/auth/v1/user',{method:'GET',headers:{apikey:process.env.SUPABASE_ANON_KEY,Authorization:'Bearer '+accessToken}});
+      if(!r.ok)return null;
+      const j=await r.json();
+      return j&&j.email?{email:j.email.toLowerCase(),id:j.id,user_id:j.id}:null;
+    };
+    let user=await resolveUser(token);
+    if(user)return user;
+    // Refresh centrally when a browser supplies a refresh token. This avoids
+    // relying on multiple frontend SDK/localStorage session implementations.
+    if(refreshToken){
+      const rr=await fetch(process.env.SUPABASE_URL+'/auth/v1/token?grant_type=refresh_token',{
+        method:'POST',
+        headers:{'Content-Type':'application/json',apikey:process.env.SUPABASE_ANON_KEY,Authorization:'Bearer '+process.env.SUPABASE_ANON_KEY},
+        body:JSON.stringify({refresh_token:refreshToken})
+      });
+      const refreshed=await rr.json();
+      if(rr.ok&&refreshed?.access_token){
+        user=await resolveUser(refreshed.access_token);
+        if(user)return {...user,refreshed_access_token:refreshed.access_token,refreshed_refresh_token:refreshed.refresh_token||refreshToken};
+      }
+    }
+    return null;
+  }catch(e){console.error('[AUTH] getUser failed:',e.message);return null;}
 }
 function isAdminUser(user){
   if(!user||!user.email) return false;
