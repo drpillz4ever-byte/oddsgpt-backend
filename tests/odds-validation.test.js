@@ -50,3 +50,30 @@ test('FREE auto-publication rejects selections without complete odds provenance'
   assert.match(route,/bookmaker:pick\.bookmaker/,'FREE publication must retain the real bookmaker');
   assert.doesNotMatch(route,/Market supplied by odds feed|Odds feed/,'FREE publication must not invent market or bookmaker metadata');
 });
+
+
+test('daily FREE-slip migration creates the shared publication table without touching customer data',()=>{
+  const migration=readFileSync(new URL('../migrations/2026-12-01-daily-slips.sql',import.meta.url),'utf8');
+  assert.match(migration,/CREATE TABLE IF NOT EXISTS public\.daily_slips/);
+  assert.match(migration,/date DATE NOT NULL UNIQUE/);
+  assert.match(migration,/games JSONB NOT NULL/);
+  assert.match(migration,/ENABLE ROW LEVEL SECURITY/);
+  assert.doesNotMatch(migration,/DROP TABLE|TRUNCATE|DELETE FROM|DROP COLUMN/i);
+});
+
+test('scheduled FREE publication is protected by CRON_SECRET and requires complete verified odds',()=>{
+  const start=source.indexOf("if(endpoint==='publish-free-slip')");
+  const end=source.indexOf("if(endpoint==='free-slip')",start);
+  assert.ok(start>=0&&end>start,'scheduled FREE publication route must exist');
+  const route=source.slice(start,end);
+  assert.match(route,/CRON_SECRET/);
+  assert.match(route,/filter\(isVerifiedOddsSelection\)/);
+  assert.match(route,/alreadyPublished/);
+  assert.match(route,/Nothing was published/);
+});
+
+test('Vercel schedules FREE publication after fixture collection',()=>{
+  const config=JSON.parse(readFileSync(new URL('../vercel.json',import.meta.url),'utf8'));
+  assert.ok(config.crons.some(c=>c.path.includes('collect-fixtures')&&c.schedule==='0 10 * * *'));
+  assert.ok(config.crons.some(c=>c.path.includes('publish-free-slip')&&c.schedule==='10 10 * * *'));
+});
