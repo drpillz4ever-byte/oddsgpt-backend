@@ -1333,6 +1333,25 @@ Plan: ${planDef.label}
   
   // V196 AUTH VIA BACKEND - Fixes "Supabase not loaded" - Frontend no longer needs CDN supabase-js
   // Frontend calls POST ?endpoint=auth-login {email, password} -> backend calls Supabase Auth REST directly
+  // Refresh an existing customer's Supabase session before sensitive account actions.
+  // Supabase rotates refresh tokens; return both updated tokens to the browser.
+  if(endpoint==='auth-refresh'){
+    const b=body||{};
+    const refreshToken=(b.refresh_token||b.refreshToken||'').toString().trim();
+    if(!refreshToken) return res.status(400).json({ok:false,error:'Refresh token missing'});
+    if(!process.env.SUPABASE_URL||!process.env.SUPABASE_ANON_KEY) return res.status(500).json({ok:false,error:'Supabase not configured on backend'});
+    try{
+      const r=await fetch(process.env.SUPABASE_URL+'/auth/v1/token?grant_type=refresh_token',{
+        method:'POST',
+        headers:{'Content-Type':'application/json',apikey:process.env.SUPABASE_ANON_KEY,Authorization:'Bearer '+process.env.SUPABASE_ANON_KEY},
+        body:JSON.stringify({refresh_token:refreshToken})
+      });
+      const j=await r.json();
+      if(!r.ok||j.error||!j.access_token) return res.status(401).json({ok:false,error:j.error_description||j.msg||j.message||'Session expired. Please log in again.'});
+      return res.json({ok:true,access_token:j.access_token,refresh_token:j.refresh_token,user:j.user,expires_in:j.expires_in,token_type:j.token_type});
+    }catch(e){return res.status(500).json({ok:false,error:'Session refresh failed: '+e.message});}
+  }
+
   if(endpoint==='auth-login' || endpoint==='login'){
     const b=body||{};
     const email=(b.email||'').toString().trim().toLowerCase();
