@@ -117,7 +117,9 @@ async function supaFetch(path, opts={}){
         Authorization: 'Bearer '+process.env.SUPABASE_SERVICE_ROLE_KEY,
         'Content-Type':'application/json',
         ...(opts.headers||{}),
-        ...(opts.method && opts.method!=='GET' ? {Prefer:'return=representation'} : {}),
+        ...(opts.method && opts.method!=='GET' ? {
+          Prefer:[opts.headers&&opts.headers.Prefer,'return=representation'].filter(Boolean).join(',')
+        } : {}),
       },
       body: opts.body ? JSON.stringify(opts.body) : undefined,
     });
@@ -181,13 +183,114 @@ function isFixtureValid(fx){
   if(isYouthOrWomenLeague(fx.league||fx.competition||fx.league_name)) return false;
   return true;
 }
+
+// Normalize provider fixtures into a stable cache shape. Prices are intentionally absent
+// unless a provider supplies verified bookmaker markets through a separate odds endpoint.
+function normalizeFootballFixture(f){
+  return {
+    sport:'football', provider:'api-football',
+    provider_fixture_id:String(f.fixture?.id||''),
+    league_id:f.league?.id??null, league:f.league?.name||'',
+    country:f.league?.country||'', season:f.league?.season??null,
+    home_id:f.teams?.home?.id??null, home:f.teams?.home?.name||'',
+    away_id:f.teams?.away?.id??null, away:f.teams?.away?.name||'',
+    kickoff:f.fixture?.date||null, timezone:f.fixture?.timezone||null,
+    status:f.fixture?.status?.short||'NS',
+    venue:f.fixture?.venue?.name||null, referee:f.fixture?.referee||null,
+    odds:null, markets:[]
+  };
+}
+function normalizeBasketballFixture(g){
+  return {
+    sport:'basketball', provider:'api-sports-basketball',
+    provider_fixture_id:String(g.id||''),
+    league_id:g.league?.id??null, league:g.league?.name||'',
+    country:g.country?.name||g.league?.country?.name||'',
+    season:g.league?.season??null,
+    home_id:g.teams?.home?.id??null, home:g.teams?.home?.name||'',
+    away_id:g.teams?.away?.id??null, away:g.teams?.away?.name||'',
+    kickoff:g.date||null, timezone:g.timezone||'Africa/Lagos',
+    status:g.status?.short||g.status?.long||'NS',
+    venue:g.arena?.name||g.venue?.name||null,
+    odds:null, markets:[]
+  };
+}
+function flattenProviderOdds(entries, sport, collectedAt){
+  const out=[];
+  for(const entry of (entries||[])){
+    const fixtureId=String(sport==='football'?(entry.fixture?.id??''):(entry.game?.id??''));
+    if(!fixtureId) continue;
+    for(const bookmaker of (entry.bookmakers||[])){
+      for(const bet of (bookmaker.bets||[])){
+        for(const value of (bet.values||[])){
+          const odd=Number(value.odd);
+          if(!Number.isFinite(odd)||odd<=1||value.suspended===true) continue;
+          const market=[bet.name,value.value,value.handicap].filter(Boolean).join(' — ');
+          if(!market) continue;
+          out.push({
+            id:fixtureId,odd,market,bookmaker:bookmaker.name||String(bookmaker.id||'Unknown'),
+            odds_source:sport==='football'?'API-Football':'API-Sports Basketball',
+            odds_updated_at:entry.update||entry.updated_at||collectedAt,
+            bookmaker_id:bookmaker.id??null,bet_id:bet.id??null,
+            market_value:value.value??null,line:value.handicap??null
+          });
+        }
+      }
+    }
+  }
+  return out;
+}
+async function fetchProviderFixtures(url, key, header, usage=null){
+  const r=await fetch(url,{method:'GET',headers:{[header]:key}});
+  if(Array.isArray(usage)){
+    let host='sports provider'; try{host=new URL(url).hostname;}catch(e){}
+    const requestUrl=new URL(url);
+    usage.push({
+      provider:host,
+      endpoint:requestUrl.pathname,
+      requestedAt:new Date().toISOString(),
+      httpStatus:r.status,
+      dailyLimit:r.headers.get('x-ratelimit-requests-limit'),
+      dailyRemaining:r.headers.get('x-ratelimit-requests-remaining'),
+      minuteLimit:r.headers.get('x-ratelimit-limit'),
+      minuteRemaining:r.headers.get('x-ratelimit-remaining')
+    });
+  }
+  const raw=await r.text();
+  let data;
+  try{data=raw?JSON.parse(raw):{};}
+  catch(e){throw new Error('Provider returned invalid JSON (HTTP '+r.status+')');}
+  const host=(()=>{try{return new URL(url).hostname;}catch(e){return 'sports provider';}})();
+  const safeMessage=(value)=>{
+    let message=typeof value==='string'?value:JSON.stringify(value);
+    message=String(message||'Unknown provider error');
+    if(key) message=message.replaceAll(String(key),'[redacted]');
+    message=message
+      .replace(/Bearer\s+\S+/gi,'Bearer [redacted]')
+      .replace(/(api[-_ ]?key|token|authorization)(["'\s:=]+)[^,"'}\s]+/gi,'$1$2[redacted]')
+      .slice(0,400);
+    return message;
+  };
+  const errors=data.errors;
+  const hasErrors=errors && (Array.isArray(errors)?errors.length:Object.keys(errors).length);
+  if(!r.ok){
+    const detail=hasErrors?safeMessage(errors):safeMessage(data.message||data.error||('HTTP '+r.status));
+    throw new Error(host+' returned HTTP '+r.status+': '+detail);
+  }
+  if(hasErrors) throw new Error(host+' API error: '+safeMessage(errors));
+  if(!Array.isArray(data.response)){
+    throw new Error(host+' response did not contain a fixture list (HTTP '+r.status+')');
+  }
+  return data.response;
+}
+
 async function fetchPoolForDate(dateStr){
   // Try Supabase pools first
   const pools = await supaGet(`pools?date=eq.${dateStr}&select=*&limit=1`);
   if(pools && pools.length && pools[0].candidates){
     let cand=pools[0].candidates;
     if(typeof cand==='string'){ try{ cand=JSON.parse(cand);}catch(e){} }
-    if(Array.isArray(cand) && cand.length) return cand;
+    if(Array.isArray(cand) && cand.length && cand.some(isVerifiedOddsSelection)) return cand;
   }
   // Try games_pool legacy
   const gp = await supaGet(`games_pool?date=eq.${dateStr}&select=*&limit=1`);
@@ -196,7 +299,19 @@ async function fetchPoolForDate(dateStr){
     if(typeof cand==='string'){ try{ cand=JSON.parse(cand);}catch(e){} }
     if(Array.isArray(cand) && cand.length) return cand;
   }
-  // If no pool, fetch from API-Football (2 calls per day pooled)
+  // Read the scheduled collector cache before making any provider request.
+  const cached=await supaGet(`fixture_cache?date=eq.${dateStr}&sport=eq.football&select=fixture&order=collected_at.asc`);
+  if(Array.isArray(cached)&&cached.length){
+    return cached.flatMap(row=>{
+      const f=row.fixture||{};
+      if(!f.provider_fixture_id||!f.home||!f.away) return [];
+      const base={id:f.provider_fixture_id,provider:f.provider,sport:'football',home:f.home,away:f.away,league:f.league||'',time:f.kickoff||'',status:f.status||'NS',league_id:f.league_id,home_id:f.home_id,away_id:f.away_id,country:f.country||''};
+      const markets=Array.isArray(f.markets)?f.markets:[];
+      if(!markets.length) return [{...base,odds:null,markets:[]}];
+      return markets.map(m=>({...base,...m,id:f.provider_fixture_id,markets:[m]}));
+    }).filter(isFixtureValid);
+  }
+  // Fallback only when no cached football fixtures exist.
   if(!process.env.API_FOOTBALL_KEY) return [];
   try{
     const r = await fetch(`https://v3.football.api-sports.io/fixtures?date=${dateStr}`,{headers:{'x-apisports-key':process.env.API_FOOTBALL_KEY}});
@@ -215,6 +330,30 @@ async function fetchPoolForDate(dateStr){
     return fixtures.filter(isFixtureValid);
   }catch(e){ return []; }
 }
+function isVerifiedOddsSelection(g){
+  if(!g||!g.id) return false;
+  const odd=Number(g.odd??g.odds);
+  if(!Number.isFinite(odd)||odd<=1) return false;
+  if(!String(g.market||g.selection||'').trim()) return false;
+  if(!String(g.bookmaker||'').trim()) return false;
+  if(!String(g.odds_source||g.odds_provider||'').trim()) return false;
+  const updated=g.odds_updated_at||g.odds_timestamp;
+  if(!updated||!Number.isFinite(Date.parse(updated))) return false;
+  // Cached odds retained after a refresh miss are diagnostic only, never slip-eligible.
+  if(g.odds_stale===true) return false;
+  return true;
+}
+function isUpcomingVerifiedSelection(g, now=Date.now()){
+  if(!isFixtureValid(g)||!isVerifiedOddsSelection(g)) return false;
+  const kickoff=Date.parse(g.time||g.kickoff||g.date||'');
+  if(!Number.isFinite(kickoff)||kickoff<=now) return false;
+  const status=String(g.status||'').trim().toUpperCase();
+  if(status && !['NS','TBD','NOT STARTED','SCHEDULED'].includes(status)) return false;
+  const updated=Date.parse(g.odds_updated_at||g.odds_timestamp||'');
+  const maxAgeMs=6*60*60*1000;
+  if(!Number.isFinite(updated)||updated>now+5*60*1000||now-updated>maxAgeMs) return false;
+  return true;
+}
 function calculateCombinedOdds(games){
   let total=1;
   for(const g of games){
@@ -230,15 +369,21 @@ function generateSafeSlip(candidates){
   if(!valid.length) return null;
   // Try to build 2-3 selections to hit 2-3 odds: use odds around 1.3-1.5
   let selected=[];
+  const usedFixtureIds=new Set();
   let combined=1;
   for(const g of valid){
     if(selected.length>=7) break;
-    const odd = parseFloat(g.odd||g.odds);
-    if(!Number.isFinite(odd)) continue;
+    if(usedFixtureIds.has(String(g.id))) continue;
+    const odd = Number(g.odd??g.odds);
+    const market=String(g.market||g.selection||'').trim();
+    const bookmaker=String(g.bookmaker||'').trim();
+    // Do not manufacture a market label or bookmaker for an unverified price.
+    if(!isVerifiedOddsSelection(g)||!Number.isFinite(odd)||odd<=1||!market||!bookmaker) continue;
     if(odd<1.2 || odd>2.0) continue;
     const newCombined = combined*odd;
     if(newCombined>3.00) continue;
-    selected.push({...g, odd: Math.round(odd*100)/100, market: g.market||'Home Win / Over 1.5 / Double Chance - evidence based'});
+    selected.push({...g, odd: Math.round(odd*100)/100, market, bookmaker});
+    usedFixtureIds.add(String(g.id));
     combined=newCombined;
     if(combined>=2.00 && combined<=3.00 && selected.length>=1) break;
   }
@@ -246,30 +391,35 @@ function generateSafeSlip(candidates){
   combined = calculateCombinedOdds(selected);
   if(combined<2.00 || combined>3.00){
     // If not in range, try adjust to 1 selection with odd 2-3 if available
-    const single = valid.find(g=>{ const o=parseFloat(g.odd||1.5); return o>=2.0 && o<=3.0; });
+    const single = valid.find(g=>{ const o=Number(g.odd??g.odds); return Number.isFinite(o)&&o>=2.0&&o<=3.0&&isVerifiedOddsSelection(g); });
     if(single){
-      selected=[{...single, odd: parseFloat(single.odd||2.2)}];
-      combined=parseFloat(single.odd||2.2);
+      selected=[{...single, odd:Number(single.odd??single.odds), market:single.market||single.selection, bookmaker:single.bookmaker}];
+      combined=Number(single.odd??single.odds);
     } else {
       return null; // Do not invent
     }
   }
-  return {games:selected, combined: Math.round(combined*100)/100, bookmaker:'SportyBet / 1xBet - real odds where available'};
+  return {games:selected, combined: Math.round(combined*100)/100, bookmaker:selected[0].bookmaker};
 }
 function generateAdditionalSlip(candidates, maxLegs, targetRange){
   let valid=(candidates||[]).filter(isFixtureValid);
   if(!valid.length) return null;
   const maxOdds=100;
   let selected=[];
+  const usedFixtureIds=new Set();
   let combined=1;
   for(const g of valid){
     if(selected.length>=maxLegs) break;
-    const odd=parseFloat(g.odd||g.odds);
-    if(!Number.isFinite(odd)) continue;
+    if(usedFixtureIds.has(String(g.id))) continue;
+    const odd=Number(g.odd??g.odds);
+    const market=String(g.market||g.selection||'').trim();
+    const bookmaker=String(g.bookmaker||'').trim();
+    if(!isVerifiedOddsSelection(g)||!Number.isFinite(odd)||odd<=1||!market||!bookmaker) continue;
     if(odd<1.05) continue;
     const newCombined=combined*odd;
     if(newCombined>maxOdds) continue;
-    selected.push({...g, odd: Math.round(odd*100)/100, market: g.market||'Evidence based'});
+    selected.push({...g, odd: Math.round(odd*100)/100, market, bookmaker});
+    usedFixtureIds.add(String(g.id));
     combined=newCombined;
     if(combined>= (targetRange?.min||1) && combined<= (targetRange?.max||100) ) {
       if(Math.random()>0.5) break;
@@ -278,7 +428,7 @@ function generateAdditionalSlip(candidates, maxLegs, targetRange){
   if(!selected.length) return null;
   combined=calculateCombinedOdds(selected);
   if(combined>100) return null; // hard max
-  return {games:selected, combined, bookmaker:'Real odds'};
+  return {games:selected, combined, bookmaker:selected[0].bookmaker};
 }
 function generateBangerSlip(candidates){
   return generateAdditionalSlip(candidates, 20, {min:1, max:100});
@@ -312,9 +462,17 @@ async function getActiveSubscription(email){
 }
 async function getAIUsage(email){
   const today=watBusinessDay();
-  const rows=await supaGet(`ai_usage?email=eq.${email}&date=eq.${today}&select=*&limit=1`);
-  if(!rows||!rows.length) return {email, date:today, count:0, last_hash:''};
-  return rows[0];
+  const empty={email, date:today, count:0, last_hash:''};
+  // Fail closed: a database outage must never be interpreted as zero AI usage.
+  // An empty successful query means no usage row; a failed query is an error.
+  const result=await supaGetDetailed(`ai_usage?email=eq.${encodeURIComponent(email)}&date=eq.${today}&select=*&limit=1`);
+  if(!result.ok){
+    console.error('AI usage lookup failed; blocking AI until usage can be verified:',result.error);
+    throw new Error('AI usage could not be verified. Please try again shortly.');
+  }
+  const rows=Array.isArray(result.data)?result.data:[];
+  const row=rows.length?rows[0]:null;
+  return row && typeof row==='object' ? {...empty,...row,count:Number(row.count)||0} : empty;
 }
 async function incrementAIUsage(email, plan, qHash, answer){
   const today=watToday();
@@ -333,7 +491,7 @@ async function incrementAIUsage(email, plan, qHash, answer){
 async function callGemini(prompt){
   if(!process.env.GEMINI_API_KEY) return null;
   try{
-    const r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${process.env.GEMINI_API_KEY}`,{
+    const r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key=${process.env.GEMINI_API_KEY}`,{
       method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({contents:[{parts:[{text:prompt}]}]})
     });
@@ -510,6 +668,242 @@ export default async function handler(req, res){
     return res.json({ok:true, footballKey:!!process.env.API_FOOTBALL_KEY, basketballKey:!!process.env.API_BASKETBALL_KEY, geminiKey:!!process.env.GEMINI_API_KEY, groqKey:!!process.env.GROQ_API_KEY, paystackKey:!!process.env.PAYSTACK_SECRET_KEY});
   }
   if(endpoint==='warmup'){ return res.json({ok:true, date:watToday()}); }
+
+  if(endpoint==='provider-quota'){
+    const user=await getUser(req);
+    if(!user) return res.status(401).json({ok:false,error:'Login required',code:'LOGIN_REQUIRED'});
+    if(!isAdminUser(user)) return res.status(403).json({ok:false,error:'Admin access required',code:'ADMIN_REQUIRED'});
+    const logs=await supaGetDetailed('provider_quota_logs?select=provider,endpoint,requested_at,http_status,daily_limit,daily_remaining,minute_limit,minute_remaining&order=requested_at.desc&limit=200');
+    if(!logs.ok) return res.status(503).json({ok:false,error:'Quota history is unavailable. Apply migrations/2026-11-30-provider-quota-logs.sql first.',details:logs.error});
+    const rows=Array.isArray(logs.data)?logs.data:[];
+    const latestByProvider={};
+    for(const row of rows){
+      if(!latestByProvider[row.provider]) latestByProvider[row.provider]=row;
+    }
+    return res.json({ok:true,source:'provider-response-headers',latestByProvider,history:rows});
+  }
+
+  if(endpoint==='fixture-summary'){
+    const requestUrl=new URL(req.url||'/', 'https://oddsgpt.internal');
+    const query=req.query||Object.fromEntries(requestUrl.searchParams.entries());
+    const requestedDate=String(query.date||'');
+    const dates=requestedDate?[requestedDate]:[watToday(),watDatePlus(1)];
+    if(dates.some(date=>!/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(date))){
+      return res.status(400).json({ok:false,error:'date must be YYYY-MM-DD'});
+    }
+    const summary=[];
+    for(const date of dates){
+      for(const sport of ['football','basketball']){
+        const cached=await supaGetDetailed(`fixture_cache?date=eq.${date}&sport=eq.${sport}&select=fixture,provider_fixture_id,provider,collected_at`);
+        if(!cached.ok) return res.status(500).json({ok:false,error:'Could not read fixture cache',date,sport,details:cached.error});
+        const rows=Array.isArray(cached.data)?cached.data:[];
+        const fixtures=rows.map(row=>row.fixture||{});
+        const bookmakerSet=new Set();
+        const sourceSet=new Set();
+        let marketCount=0;
+        let fixturesWithOdds=0;
+        let fixturesWithFreshOdds=0;
+        let fixturesWithStaleOdds=0;
+        let staleOrMissingOdds=0;
+        for(const fixture of fixtures){
+          const markets=Array.isArray(fixture.markets)?fixture.markets:[];
+          if(markets.length){
+            fixturesWithOdds++;
+            if(fixture.odds_stale===true) fixturesWithStaleOdds++;
+            else fixturesWithFreshOdds++;
+          } else staleOrMissingOdds++;
+          marketCount+=markets.length;
+          for(const market of markets){
+            if(market.bookmaker) bookmakerSet.add(String(market.bookmaker));
+            if(market.odds_source) sourceSet.add(String(market.odds_source));
+          }
+        }
+        summary.push({
+          date,sport,fixtureCount:fixtures.length,fixturesWithOdds,
+          fixturesWithFreshOdds,fixturesWithStaleOdds,
+          fixturesWithoutOdds:staleOrMissingOdds,marketCount,
+          bookmakerCount:bookmakerSet.size,bookmakers:[...bookmakerSet].sort(),
+          oddsSources:[...sourceSet].sort(),
+          sample:fixtures.slice(0,3).map(f=>({
+            fixtureId:f.provider_fixture_id,home:f.home,away:f.away,
+            kickoff:f.kickoff,marketCount:Array.isArray(f.markets)?f.markets.length:0
+          }))
+        });
+      }
+    }
+    return res.json({ok:true,source:'supabase-cache',dates,summary});
+  }
+
+  if(endpoint==='cached-fixtures'){
+    const requestUrl=new URL(req.url||'/', 'https://oddsgpt.internal');
+    const query=req.query||Object.fromEntries(requestUrl.searchParams.entries());
+    const sport=String(query.sport||'football').toLowerCase();
+    if(!['football','basketball'].includes(sport)) return res.status(400).json({ok:false,error:'sport must be football or basketball'});
+    const date=String(query.date||watToday());
+    if(!/^\d{4}-\d{2}-\d{2}$/.test(date)) return res.status(400).json({ok:false,error:'date must be YYYY-MM-DD'});
+    const cached=await supaGetDetailed(`fixture_cache?date=eq.${date}&sport=eq.${sport}&select=fixture,provider_fixture_id,provider,collected_at&order=collected_at.desc`);
+    if(!cached.ok) return res.status(500).json({ok:false,error:'Could not read cached fixtures',details:cached.error});
+    const fixtures=(cached.data||[]).map(row=>row.fixture||{}).filter(f=>f.provider_fixture_id&&f.home&&f.away);
+    return res.json({ok:true,date,sport,count:fixtures.length,fixtures,source:'supabase-cache',oddsAvailable:false});
+  }
+
+  if(endpoint==='collect-fixtures'){
+    const cronSecret=process.env.CRON_SECRET;
+    if(!cronSecret) return res.status(503).json({ok:false,error:'CRON_SECRET is not configured'});
+    const authHeader=(req.headers&&req.headers.authorization)||'';
+    if(authHeader!=='Bearer '+cronSecret) return res.status(401).json({ok:false,error:'Unauthorized'});
+    if(!process.env.SUPABASE_URL||!process.env.SUPABASE_SERVICE_ROLE_KEY) return res.status(503).json({ok:false,error:'Supabase is not configured'});
+    if(!process.env.API_FOOTBALL_KEY&&!process.env.API_BASKETBALL_KEY) return res.status(503).json({ok:false,error:'No sports provider keys are configured'});
+    const lookaheadRaw=Number.parseInt(process.env.FIXTURE_LOOKAHEAD_DAYS||'2',10);
+    const lookaheadDays=Number.isFinite(lookaheadRaw)?Math.min(8,Math.max(1,lookaheadRaw)):2;
+    const dates=Array.from({length:lookaheadDays},(_,i)=>watDatePlus(i));
+    const results=[];
+    const providerUsage=[];
+    for(const date of dates){
+      for(const sport of ['football','basketball']){
+        if(sport==='basketball' && process.env.ENABLE_BASKETBALL_COLLECTION!=='true'){
+          results.push({date,sport,ok:false,skipped:true,reason:'Basketball collection is disabled until the API-Sports plan includes the current season. Set ENABLE_BASKETBALL_COLLECTION=true after upgrading and verifying provider access.'});
+          continue;
+        }
+        const key=sport==='football'?process.env.API_FOOTBALL_KEY:process.env.API_BASKETBALL_KEY;
+        if(!key){results.push({date,sport,ok:false,skipped:true,reason:'Provider key not configured'});continue;}
+        try{
+          const fixtures=sport==='football'
+            ? await fetchProviderFixtures('https://v3.football.api-sports.io/fixtures?date='+encodeURIComponent(date),key,'x-apisports-key',providerUsage)
+            : await fetchProviderFixtures('https://v1.basketball.api-sports.io/games?date='+encodeURIComponent(date)+'&timezone=Africa%2FLagos',key,'x-apisports-key',providerUsage);
+          const normalized=fixtures.map(sport==='football'?normalizeFootballFixture:normalizeBasketballFixture)
+            .filter(x=>x.provider_fixture_id&&x.home&&x.away);
+          const collectedAt=new Date().toISOString();
+          const oddsByFixture=new Map();
+          if(sport==='football'){
+            // API-Football supports odds lookup by date, paginated at 10 entries per page.
+            const maxPagesRaw=Number.parseInt(process.env.FOOTBALL_ODDS_MAX_PAGES||'3',10);
+            const maxPages=Number.isFinite(maxPagesRaw)?Math.min(3,Math.max(1,maxPagesRaw)):3;
+            for(let page=1;page<=maxPages;page++){
+              const oddsEntries=await fetchProviderFixtures('https://v3.football.api-sports.io/odds?date='+encodeURIComponent(date)+'&timezone=Africa%2FLagos&page='+page,key,'x-apisports-key',providerUsage);
+              for(const item of flattenProviderOdds(oddsEntries,'football',collectedAt)){
+                if(!oddsByFixture.has(item.id)) oddsByFixture.set(item.id,[]);
+                oddsByFixture.get(item.id).push(item);
+              }
+              if(oddsEntries.length<10) break;
+            }
+          } else {
+            // Basketball odds are queried by league + season to avoid one request per game.
+            const leagueSeasons=[...new Map(normalized.filter(f=>f.league_id&&f.season).map(f=>[String(f.league_id)+'|'+String(f.season),{league:f.league_id,season:f.season}])).values()];
+            for(const ls of leagueSeasons){
+              const oddsEntries=await fetchProviderFixtures('https://v1.basketball.api-sports.io/odds?league='+encodeURIComponent(ls.league)+'&season='+encodeURIComponent(ls.season),key,'x-apisports-key',providerUsage);
+              for(const item of flattenProviderOdds(oddsEntries,'basketball',collectedAt)){
+                if(!oddsByFixture.has(item.id)) oddsByFixture.set(item.id,[]);
+                oddsByFixture.get(item.id).push(item);
+              }
+            }
+          }
+          for(const fixture of normalized){
+            const markets=oddsByFixture.get(String(fixture.provider_fixture_id))||[];
+            fixture.markets=markets;
+            fixture.odds=markets.length?markets[0].odd:null;
+            if(markets.length){
+              fixture.odd=markets[0].odd; fixture.market=markets[0].market;
+              fixture.bookmaker=markets[0].bookmaker; fixture.odds_source=markets[0].odds_source;
+              fixture.odds_updated_at=markets[0].odds_updated_at;
+            }
+          }
+          // Preserve previously collected odds when today's limited free-plan odds pages
+          // do not include a fixture. Mark them stale so they remain visible for diagnosis
+          // but can never be selected for a published slip.
+          const existingResult=await supaGetDetailed(`fixture_cache?date=eq.${date}&sport=eq.${sport}&select=fixture,provider_fixture_id`);
+          if(!existingResult.ok) throw new Error('Could not read existing fixture cache before refresh: '+existingResult.error);
+          const existingById=new Map((Array.isArray(existingResult.data)?existingResult.data:[])
+            .map(row=>[String(row.provider_fixture_id),row.fixture||{}]));
+          for(const fixture of normalized){
+            const previous=existingById.get(String(fixture.provider_fixture_id));
+            const freshMarkets=Array.isArray(fixture.markets)?fixture.markets:[];
+            const previousMarkets=Array.isArray(previous?.markets)?previous.markets:[];
+            if(freshMarkets.length){
+              fixture.odds_stale=false;
+            } else if(previousMarkets.length){
+              fixture.markets=previousMarkets.map(m=>({...m,odds_stale:true}));
+              fixture.odds=previous.odds??previousMarkets[0].odd??null;
+              fixture.odd=previous.odd??previousMarkets[0].odd??null;
+              fixture.market=previous.market??previousMarkets[0].market??null;
+              fixture.bookmaker=previous.bookmaker??previousMarkets[0].bookmaker??null;
+              fixture.odds_source=previous.odds_source??previousMarkets[0].odds_source??null;
+              fixture.odds_updated_at=previous.odds_updated_at??previousMarkets[0].odds_updated_at??null;
+              fixture.odds_stale=true;
+            }
+          }
+          const rows=normalized.map(f=>({date,sport,provider:f.provider,provider_fixture_id:f.provider_fixture_id,fixture:f,collected_at:collectedAt}));
+          let saved=0;
+          if(rows.length){
+            // Keep PostgREST writes small enough for Supabase statement timeouts.
+            const batchSize=25;
+            for(let offset=0;offset<rows.length;offset+=batchSize){
+              const batch=rows.slice(offset,offset+batchSize);
+              const write=await supaFetch('fixture_cache?on_conflict=date,sport,provider,provider_fixture_id',{
+                method:'POST',body:batch,
+                headers:{Prefer:'resolution=merge-duplicates,return=representation'}
+              });
+              if(!write.ok) throw new Error('Fixture cache write failed at row '+offset+': '+write.error);
+              saved+=Array.isArray(write.data)?write.data.length:batch.length;
+            }
+          }
+          results.push({date,sport,ok:true,fetched:fixtures.length,normalized:rows.length,saved});
+        }catch(e){
+          console.error('Fixture collection failed',date,sport,e.message);
+          results.push({date,sport,ok:false,error:e.message});
+        }
+      }
+    }
+    if(providerUsage.length){
+      const quotaRows=providerUsage.map(item=>({
+        provider:item.provider,endpoint:item.endpoint,requested_at:item.requestedAt,
+        http_status:item.httpStatus,daily_limit:item.dailyLimit,daily_remaining:item.dailyRemaining,
+        minute_limit:item.minuteLimit,minute_remaining:item.minuteRemaining
+      }));
+      const quotaWrite=await supaFetch('provider_quota_logs',{
+        method:'POST',body:quotaRows,headers:{Prefer:'return=minimal'}
+      });
+      if(!quotaWrite.ok) console.error('Provider quota history could not be saved:',quotaWrite.error);
+    }
+    const failures=results.filter(x=>!x.ok&&!x.skipped).length;
+    const successes=results.filter(x=>x.ok).length;
+    return res.status(failures===results.length?502:200).json({
+      ok:failures===0,partial:results.some(x=>x.skipped),dates,summary:{successful:successes,failed:failures,skipped:results.filter(x=>x.skipped).length},
+      results,providerUsage,oddsNote:'Fixture collection does not create bookmaker odds. Odds remain null until verified provider markets are collected.'
+    });
+  }
+
+
+  // Scheduled shared FREE-slip publication (11:10 WAT / 10:10 UTC).
+  // Only current, traceable bookmaker prices are eligible; never invent selections.
+  if(endpoint==='publish-free-slip'){
+    const cronSecret=process.env.CRON_SECRET;
+    if(!cronSecret) return res.status(503).json({ok:false,error:'CRON_SECRET is not configured'});
+    const authHeader=(req.headers&&(req.headers.authorization||req.headers.Authorization))||'';
+    if(authHeader!=='Bearer '+cronSecret) return res.status(401).json({ok:false,error:'Unauthorized'});
+    if(!process.env.SUPABASE_URL||!process.env.SUPABASE_SERVICE_ROLE_KEY) return res.status(503).json({ok:false,error:'Supabase is not configured'});
+    const today=watBusinessDay();
+    const existing=await supaGetDetailed(`daily_slips?date=eq.${today}&select=*&limit=1`);
+    if(!existing.ok) return res.status(500).json({ok:false,error:'Could not check today’s FREE slip before publication: '+existing.error});
+    if(Array.isArray(existing.data)&&existing.data.length){
+      return res.json({ok:true,date:today,alreadyPublished:true,message:'Today’s shared FREE selection is already published.'});
+    }
+    const pool=await fetchPoolForDate(today);
+    const candidates=(pool||[]).filter(isUpcomingVerifiedSelection).filter(g=>{
+      const odd=Number(g.odd??g.odds);
+      return Number.isFinite(odd)&&odd>=1.50&&odd<=2.00;
+    });
+    if(!candidates.length){
+      return res.status(409).json({ok:false,date:today,error:'No current fixture with complete verified odds (market, bookmaker, source and timestamp) between 1.50 and 2.00 is available. Nothing was published.'});
+    }
+    const pick=candidates[0];
+    const odd=Number(pick.odd??pick.odds);
+    const games=[{...pick,odd,market:String(pick.market||pick.selection).trim(),bookmaker:String(pick.bookmaker).trim()}];
+    const saved=await supaFetch('daily_slips',{method:'POST',body:{date:today,games,combined:odd,bookmaker:pick.bookmaker,selected_at:new Date().toISOString()}});
+    if(!saved.ok) return res.status(500).json({ok:false,error:'Could not publish today’s verified FREE selection: '+saved.error});
+    await audit('scheduled_publish_free_slip','daily_slip',today,{match:pick.home+' vs '+pick.away,odd,bookmaker:pick.bookmaker});
+    return res.json({ok:true,date:today,hasSlip:true,games,combined:odd,bookmaker:pick.bookmaker,message:'Today’s shared FREE selection was published using verified current odds.'});
+  }
 
   // FREE SLIP - login required, shared, 1.50-2.00, one per daily cycle, published 11:10 AM WAT
   if(endpoint==='free-slip'){
@@ -753,8 +1147,10 @@ Plan: ${planDef.label}
     // Increment AI usage after success (prevent double count handled above)
     await incrementAIUsage(user.email, planDef.label, qHash, answer);
     const newUsage=await getAIUsage(user.email);
-    const remaining=planDef.ai===-1?'unlimited':Math.max(0, planDef.ai - newUsage.count);
-    return res.json({ok:true, answer, model: process.env.GEMINI_API_KEY?'Gemini + Groq':'OddsGPT AI', usage:{used:newUsage.count, limit:planDef.ai===-1?'unlimited':planDef.ai, remaining, plan:planDef.label}, slip});
+    const safeNewUsage=newUsage&&typeof newUsage==='object'?newUsage:{count:0};
+    const usedCount=Number(safeNewUsage.count)||0;
+    const remaining=planDef.ai===-1?'unlimited':Math.max(0, planDef.ai - usedCount);
+    return res.json({ok:true, answer, model: process.env.GEMINI_API_KEY?'Gemini + Groq':'OddsGPT AI', usage:{used:usedCount, limit:planDef.ai===-1?'unlimited':planDef.ai, remaining, plan:planDef.label}, slip});
   }
 
   // GENERATE SLIP - for additional slips (non-AI path, but also checks)
@@ -1003,7 +1399,7 @@ Plan: ${planDef.label}
   // ===== V200 SINGLE AI - SERVER IS SOURCE OF TRUTH =====
   // Helpers: Lagos date, quota, duplicate protection, rate limiting
   function lagosDateStr(){ return watBusinessDay(); }
-  async function getAIUsage(email, dateStr){
+  async function getAIUsageForDate(email, dateStr){
     try{
       const rows = await supaGet(`ai_usage?email=eq.${encodeURIComponent(email)}&date=eq.${dateStr}&select=*&limit=1`);
       return rows && rows.length ? rows[0] : null;
@@ -1014,10 +1410,10 @@ Plan: ${planDef.label}
     // We store requestId in ai_requests table if exists, else check ai_usage history
     try{
       const existing = await supaGet(`ai_requests?request_id=eq.${encodeURIComponent(requestId)}&select=*&limit=1`);
-      if(existing && existing.length) return {duplicate:true, usage: await getAIUsage(email, dateStr)};
+      if(existing && existing.length) return {duplicate:true, usage: await getAIUsageForDate(email, dateStr)};
     }catch(e){}
     // Increment ai_usage
-    const cur = await getAIUsage(email, dateStr);
+    const cur = await getAIUsageForDate(email, dateStr);
     if(cur){
       await supaPatch(`ai_usage?email=eq.${encodeURIComponent(email)}&date=eq.${dateStr}`, {count: (cur.count||0)+1, plan: planLabel});
     } else {
@@ -1025,7 +1421,7 @@ Plan: ${planDef.label}
     }
     // Record requestId for duplicate protection
     try{ await supaPost('ai_requests', {email, date: dateStr, request_id: requestId, plan: planLabel}); }catch(e){}
-    return {duplicate:false, usage: await getAIUsage(email, dateStr)};
+    return {duplicate:false, usage: await getAIUsageForDate(email, dateStr)};
   }
 
   // GET AI ALLOWANCE - frontend calls this to show remaining, but enforcement is in ai-ask
@@ -1037,7 +1433,7 @@ Plan: ${planDef.label}
     const planLabel = sub ? normalizePlanKey(sub.plan) : 'FREE';
     const planDef = PLANS[planLabel] || PLANS['FREE'];
     const dateStr = lagosDateStr();
-    const usage = await getAIUsage(user.email, dateStr);
+    const usage = await getAIUsageForDate(user.email, dateStr);
     const used = usage ? (usage.count||0) : 0;
     if(planDef.ai===0){
       return res.json({ok:true, plan: planDef.label, allowed:false, used, remaining:0, limit:0, unlimited:false, message:'AI Chat is available from DAILY HUSTLE and above. Upgrade your subscription to access match research, custom slips and AI assistance.'});
@@ -1130,7 +1526,24 @@ Plan: ${planDef.label}
 
     const days=[watToday(),watDatePlus(1),watDatePlus(2)];
     let poolRows=[];
-    for(const day of days){const rows=await fetchPoolForDate(day);if(Array.isArray(rows))poolRows.push(...rows);if(poolRows.length>=60)break;}
+    for(const day of days){
+      const footballRows=await fetchPoolForDate(day);
+      if(Array.isArray(footballRows)) poolRows.push(...footballRows);
+      // Basketball fixtures are loaded from the scheduled API-Sports cache.
+      // Do not call the provider on each customer AI request.
+      const basketballRows=await supaGet(`fixture_cache?date=eq.${day}&sport=eq.basketball&select=fixture&order=collected_at.desc`);
+      if(Array.isArray(basketballRows)){
+        for(const row of basketballRows){
+          const f=row.fixture||{};
+          if(!f.provider_fixture_id||!f.home||!f.away) continue;
+          const base={...f,id:f.provider_fixture_id,sport:'basketball',home:f.home,away:f.away,league:f.league||'',time:f.kickoff||'',status:f.status||'NS'};
+          const markets=Array.isArray(f.markets)?f.markets:[];
+          if(markets.length) poolRows.push(...markets.map(m=>({...base,...m,id:f.provider_fixture_id,markets:[m]})));
+          else poolRows.push({...base,odds:null,markets:[]});
+        }
+      }
+      if(poolRows.length>=120) break;
+    }
     const requestedSport=String(b.sport||'FOOTBALL').toUpperCase();
     const basketballModes=['basketball-moneyline','basketball-spread','basketball-totals','basketball-team-totals','basketball-halves-quarters','basketball-player-props'];
     const isBasketballRow=x=>/basket|nba|wnba|euroleague|nbl|ncaa/i.test(String(x.sport||x.sport_name||x.league||x.competition||''));
@@ -1173,7 +1586,7 @@ Plan: ${planDef.label}
     let sources = [];
     try{
       if(process.env.GEMINI_API_KEY){
-        const geminiRes = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key='+process.env.GEMINI_API_KEY, {
+        const geminiRes = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key='+process.env.GEMINI_API_KEY, {
           method:'POST', headers:{'Content-Type':'application/json'},
           body: JSON.stringify({contents:[{parts:[{text: systemRules+'\n\nUser request: '+userPrompt}]}]})
         });
@@ -1214,7 +1627,7 @@ Plan: ${planDef.label}
       await releaseAIRequest(user.email,dateStr,requestId);
       return res.status(503).json({ok:false, error:'AI service unavailable. No response was generated and your AI allowance was restored. Check GEMINI_API_KEY / GROQ_API_KEY in Vercel. No mock response returned.'});
     }
-    const newUsage = await getAIUsage(user.email, dateStr);
+    const newUsage = await getAIUsageForDate(user.email, dateStr);
     const newUsed = newUsage ? (newUsage.count||0) : (reservation.used||0);
     return res.json({ok:true, response: aiResponse, answer: aiResponse, type, plan: planDef.label, used: newUsed, remaining: Math.max(0,quotaLimit-newUsed), limit: quotaLimit, unlimited: planDef.ai===-1, sources});
   }
@@ -1503,17 +1916,18 @@ Plan: ${planDef.label}
       if(method!=='POST') return res.status(405).json({ok:false,error:'POST required'});
       const today=watBusinessDay();
       const pool=await fetchPoolForDate(today);
-      const candidates=(pool||[]).filter(isFixtureValid).filter(g=>{
-        const odd=Number(g.odd||g.odds);
+      // FREE publication must use the same traceability gate as SAFE and paid slips.
+      const candidates=(pool||[]).filter(isUpcomingVerifiedSelection).filter(g=>{
+        const odd=Number(g.odd??g.odds);
         return Number.isFinite(odd)&&odd>=1.50&&odd<=2.00;
       });
-      if(!candidates.length) return res.status(409).json({ok:false,error:'No real fixture with verified odds between 1.50 and 2.00 is available. No odds were invented.'});
-      const pick=candidates[0], odd=Number(pick.odd||pick.odds);
-      const games=[{...pick,odd,market:pick.market||pick.selection||'Market supplied by odds feed'}];
+      if(!candidates.length) return res.status(409).json({ok:false,error:'No real fixture with complete verified odds (market, bookmaker, source and timestamp) between 1.50 and 2.00 is available. Nothing was published.'});
+      const pick=candidates[0], odd=Number(pick.odd??pick.odds);
+      const games=[{...pick,odd,market:String(pick.market||pick.selection).trim(),bookmaker:String(pick.bookmaker).trim()}];
       const existing=await supaGet(`daily_slips?date=eq.${today}&select=*&limit=1`);
       let saved;
-      if(existing&&existing.length) saved=await supaFetch(`daily_slips?date=eq.${today}`,{method:'PATCH',body:{games,combined:odd,bookmaker:pick.bookmaker||'Odds feed',selected_at:new Date().toISOString()}});
-      else saved=await supaFetch('daily_slips',{method:'POST',body:{date:today,games,combined:odd,bookmaker:pick.bookmaker||'Odds feed',selected_at:new Date().toISOString()}});
+      if(existing&&existing.length) saved=await supaFetch(`daily_slips?date=eq.${today}`,{method:'PATCH',body:{games,combined:odd,bookmaker:pick.bookmaker,selected_at:new Date().toISOString()}});
+      else saved=await supaFetch('daily_slips',{method:'POST',body:{date:today,games,combined:odd,bookmaker:pick.bookmaker,selected_at:new Date().toISOString()}});
       if(!saved.ok) return res.status(500).json({ok:false,error:'Could not publish generated FREE selection: '+saved.error});
       await audit('generate_free_slip','daily_slip',today,{match:pick.home+' vs '+pick.away,odd});
       return res.json({ok:true,date:today,games,combined:odd,message:'Published one FREE selection using a real fixture and supplied odds.'});
@@ -1543,10 +1957,19 @@ Plan: ${planDef.label}
     if(endpoint==='admin-publish-free'){
       const today=watBusinessDay();
       const games=body.games||body.slip||[];
-      const combined=Number(body.combined||calculateCombinedOdds(games));
-      if(!Array.isArray(games)||games.length!==1) return res.status(400).json({ok:false,error:'FREE slip requires exactly one selection'});
-      const odd=Number(games[0].odd||games[0].odds||combined);
-      if(!Number.isFinite(combined)||combined<1.5||combined>2.0||!Number.isFinite(odd)||odd<1.5||odd>2.0) return res.status(400).json({ok:false,error:'FREE selection odds must be 1.50–2.00'});
+      if(!Array.isArray(games)||games.length<1||games.length>3) return res.status(400).json({ok:false,error:'FREE slip must contain 1–3 selections'});
+      // Require a real decimal price for every leg; never treat missing odds as 1.00.
+      if(games.some(g=>!isVerifiedOddsSelection(g))) return res.status(400).json({ok:false,error:'Every FREE selection must include a valid fixture ID, decimal odds, market, bookmaker, odds source and odds timestamp'});
+      const legOdds=games.map(g=>Number(g.odd ?? g.odds));
+      if(legOdds.some(o=>!Number.isFinite(o)||o<=1)) return res.status(400).json({ok:false,error:'Every FREE selection must have verified decimal odds greater than 1.00'});
+      const calculated=legOdds.reduce((acc,o)=>acc*o,1);
+      const combined=Math.round(calculated*100)/100;
+      if(combined<1.5||combined>2.0) return res.status(400).json({ok:false,error:'FREE combined odds must be 1.50–2.00'});
+      if(body.combined!=null){
+        const submitted=Number(body.combined);
+        if(!Number.isFinite(submitted)||Math.abs(submitted-combined)>0.02) return res.status(400).json({ok:false,error:'Submitted combined odds do not match the product of the selection odds'});
+      }
+      if(games.some(g=>!g||!isFixtureValid(g)||!g.id)) return res.status(400).json({ok:false,error:'Every FREE selection must reference a valid fixture'});
       const existing=await supaGet(`daily_slips?date=eq.${today}&select=*&limit=1`);
       const payload={games,combined,bookmaker:body.bookmaker||'SportyBet',selected_at:new Date().toISOString()};
       const saved=existing&&existing.length?await supaFetch(`daily_slips?date=eq.${today}`,{method:'PATCH',body:payload}):await supaFetch('daily_slips',{method:'POST',body:{date:today,...payload}});
