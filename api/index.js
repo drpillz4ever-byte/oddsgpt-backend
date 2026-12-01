@@ -343,6 +343,17 @@ function isVerifiedOddsSelection(g){
   if(g.odds_stale===true) return false;
   return true;
 }
+function isUpcomingVerifiedSelection(g, now=Date.now()){
+  if(!isFixtureValid(g)||!isVerifiedOddsSelection(g)) return false;
+  const kickoff=Date.parse(g.time||g.kickoff||g.date||'');
+  if(!Number.isFinite(kickoff)||kickoff<=now) return false;
+  const status=String(g.status||'').trim().toUpperCase();
+  if(status && !['NS','TBD','NOT STARTED','SCHEDULED'].includes(status)) return false;
+  const updated=Date.parse(g.odds_updated_at||g.odds_timestamp||'');
+  const maxAgeMs=6*60*60*1000;
+  if(!Number.isFinite(updated)||updated>now+5*60*1000||now-updated>maxAgeMs) return false;
+  return true;
+}
 function calculateCombinedOdds(games){
   let total=1;
   for(const g of games){
@@ -862,6 +873,37 @@ export default async function handler(req, res){
     });
   }
 
+
+  // Scheduled shared FREE-slip publication (11:10 WAT / 10:10 UTC).
+  // Only current, traceable bookmaker prices are eligible; never invent selections.
+  if(endpoint==='publish-free-slip'){
+    const cronSecret=process.env.CRON_SECRET;
+    if(!cronSecret) return res.status(503).json({ok:false,error:'CRON_SECRET is not configured'});
+    const authHeader=(req.headers&&(req.headers.authorization||req.headers.Authorization))||'';
+    if(authHeader!=='Bearer '+cronSecret) return res.status(401).json({ok:false,error:'Unauthorized'});
+    if(!process.env.SUPABASE_URL||!process.env.SUPABASE_SERVICE_ROLE_KEY) return res.status(503).json({ok:false,error:'Supabase is not configured'});
+    const today=watBusinessDay();
+    const existing=await supaGetDetailed(`daily_slips?date=eq.${today}&select=*&limit=1`);
+    if(!existing.ok) return res.status(500).json({ok:false,error:'Could not check today’s FREE slip before publication: '+existing.error});
+    if(Array.isArray(existing.data)&&existing.data.length){
+      return res.json({ok:true,date:today,alreadyPublished:true,message:'Today’s shared FREE selection is already published.'});
+    }
+    const pool=await fetchPoolForDate(today);
+    const candidates=(pool||[]).filter(isUpcomingVerifiedSelection).filter(g=>{
+      const odd=Number(g.odd??g.odds);
+      return Number.isFinite(odd)&&odd>=1.50&&odd<=2.00;
+    });
+    if(!candidates.length){
+      return res.status(409).json({ok:false,date:today,error:'No current fixture with complete verified odds (market, bookmaker, source and timestamp) between 1.50 and 2.00 is available. Nothing was published.'});
+    }
+    const pick=candidates[0];
+    const odd=Number(pick.odd??pick.odds);
+    const games=[{...pick,odd,market:String(pick.market||pick.selection).trim(),bookmaker:String(pick.bookmaker).trim()}];
+    const saved=await supaFetch('daily_slips',{method:'POST',body:{date:today,games,combined:odd,bookmaker:pick.bookmaker,selected_at:new Date().toISOString()}});
+    if(!saved.ok) return res.status(500).json({ok:false,error:'Could not publish today’s verified FREE selection: '+saved.error});
+    await audit('scheduled_publish_free_slip','daily_slip',today,{match:pick.home+' vs '+pick.away,odd,bookmaker:pick.bookmaker});
+    return res.json({ok:true,date:today,hasSlip:true,games,combined:odd,bookmaker:pick.bookmaker,message:'Today’s shared FREE selection was published using verified current odds.'});
+  }
 
   // FREE SLIP - login required, shared, 1.50-2.00, one per daily cycle, published 11:10 AM WAT
   if(endpoint==='free-slip'){
@@ -1875,7 +1917,7 @@ Plan: ${planDef.label}
       const today=watBusinessDay();
       const pool=await fetchPoolForDate(today);
       // FREE publication must use the same traceability gate as SAFE and paid slips.
-      const candidates=(pool||[]).filter(isFixtureValid).filter(isVerifiedOddsSelection).filter(g=>{
+      const candidates=(pool||[]).filter(isUpcomingVerifiedSelection).filter(g=>{
         const odd=Number(g.odd??g.odds);
         return Number.isFinite(odd)&&odd>=1.50&&odd<=2.00;
       });
