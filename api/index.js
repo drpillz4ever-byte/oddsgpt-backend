@@ -147,7 +147,7 @@ async function releaseAIRequest(email, dateStr, requestId){
 async function getUser(req, suppliedRefreshToken){
   try{
     const auth=(req.headers&&(req.headers.authorization||req.headers.Authorization))||'';
-    let token=auth.replace(/^Bearer\\s+/i,'').trim();
+    let token=auth.replace(/^Bearer\s+/i,'').trim();
     let refreshToken=(suppliedRefreshToken||req.headers?.['x-refresh-token']||req.headers?.['X-Refresh-Token']||'').toString().trim();
     if(!process.env.SUPABASE_URL||!process.env.SUPABASE_ANON_KEY)return null;
     const resolveUser=async(accessToken)=>{
