@@ -385,6 +385,29 @@ function isUpcomingVerifiedSelection(g, now=Date.now()){
   if(!Number.isFinite(updated)||updated>now+5*60*1000||now-updated>maxAgeMs) return false;
   return true;
 }
+function freeSlipEligibilityReason(g, now=Date.now()){
+  if(!g||!g.id) return 'missing_fixture_id';
+  if(!isFixtureValid(g)) return 'invalid_fixture';
+  const odd=Number(g.odd??g.odds);
+  if(!Number.isFinite(odd)||odd<=1) return 'missing_decimal_odds';
+  if(!String(g.market||g.selection||'').trim()) return 'missing_market';
+  if(!String(g.bookmaker||'').trim()) return 'missing_bookmaker';
+  if(!String(g.odds_source||g.odds_provider||'').trim()) return 'missing_odds_source';
+  const updatedRaw=g.odds_updated_at||g.odds_timestamp;
+  const updated=Date.parse(updatedRaw||'');
+  if(!updatedRaw||!Number.isFinite(updated)) return 'missing_or_invalid_odds_timestamp';
+  if(g.odds_stale===true) return 'stale_cached_odds';
+  const kickoff=Date.parse(g.time||g.kickoff||g.date||'');
+  if(!Number.isFinite(kickoff)) return 'missing_or_invalid_kickoff';
+  if(kickoff<=now) return 'fixture_already_started';
+  const status=String(g.status||'').trim().toUpperCase();
+  if(status&&!['NS','TBD','NOT STARTED','SCHEDULED'].includes(status)) return 'fixture_status_not_scheduled';
+  if(updated>now+5*60*1000) return 'odds_timestamp_in_future';
+  if(now-updated>6*60*60*1000) return 'odds_older_than_six_hours';
+  if(odd<1.50||odd>2.00) return 'odds_outside_free_range';
+  return null;
+}
+
 function calculateCombinedOdds(games){
   let total=1;
   for(const g of games){
@@ -736,6 +759,7 @@ export default async function handler(req, res){
         let fixturesWithFreshOdds=0;
         let fixturesWithStaleOdds=0;
         let staleOrMissingOdds=0;
+        const marketCandidates=[];
         for(const fixture of fixtures){
           const markets=Array.isArray(fixture.markets)?fixture.markets:[];
           if(markets.length){
@@ -747,14 +771,45 @@ export default async function handler(req, res){
           for(const market of markets){
             if(market.bookmaker) bookmakerSet.add(String(market.bookmaker));
             if(market.odds_source) sourceSet.add(String(market.odds_source));
+            marketCandidates.push({
+              id:fixture.provider_fixture_id,
+              home:fixture.home,away:fixture.away,league:fixture.league,
+              time:fixture.kickoff,status:fixture.status,
+              ...market,
+              odds_stale:market.odds_stale===true||fixture.odds_stale===true
+            });
           }
         }
+        const rejectionReasons={};
+        const eligibleMarkets=[];
+        const rejectedMarkets=[];
+        for(const candidate of marketCandidates){
+          const reason=freeSlipEligibilityReason(candidate);
+          if(reason) {
+            rejectionReasons[reason]=(rejectionReasons[reason]||0)+1;
+            if(rejectedMarkets.length<3) rejectedMarkets.push({
+              home:candidate.home,away:candidate.away,market:candidate.market,
+              odd:candidate.odd,reason
+            });
+          } else if(eligibleMarkets.length<3) {
+            eligibleMarkets.push({
+              home:candidate.home,away:candidate.away,market:candidate.market,
+              odd:candidate.odd,bookmaker:candidate.bookmaker,
+              oddsUpdatedAt:candidate.odds_updated_at,kickoff:candidate.time
+            });
+          }
+        }
+        const latestCollectedAt=rows.map(row=>row.collected_at).filter(Boolean).sort().at(-1)||null;
         summary.push({
           date,sport,fixtureCount:fixtures.length,fixturesWithOdds,
           fixturesWithFreshOdds,fixturesWithStaleOdds,
           fixturesWithoutOdds:staleOrMissingOdds,marketCount,
+          marketsEligibleForFreeSlip:Object.values(rejectionReasons).reduce((n)=>n,0)===0?eligibleMarkets.length:marketCandidates.filter(g=>!freeSlipEligibilityReason(g)).length,
+          marketsRejected:marketCandidates.length-marketCandidates.filter(g=>!freeSlipEligibilityReason(g)).length,
+          rejectionReasons,latestCollectedAt,
           bookmakerCount:bookmakerSet.size,bookmakers:[...bookmakerSet].sort(),
           oddsSources:[...sourceSet].sort(),
+          eligibleSample:eligibleMarkets,rejectedSample:rejectedMarkets,
           sample:fixtures.slice(0,3).map(f=>({
             fixtureId:f.provider_fixture_id,home:f.home,away:f.away,
             kickoff:f.kickoff,marketCount:Array.isArray(f.markets)?f.markets.length:0
@@ -898,7 +953,7 @@ export default async function handler(req, res){
     }
     const failures=results.filter(x=>!x.ok&&!x.skipped).length;
     const successes=results.filter(x=>x.ok).length;
-    return res.status(failures===results.length?502:200).json({
+    return res.status(failures>0?502:200).json({
       ok:failures===0,partial:results.some(x=>x.skipped),dates,summary:{successful:successes,failed:failures,skipped:results.filter(x=>x.skipped).length},
       results,providerUsage,oddsNote:'Fixture collection does not create bookmaker odds. Odds remain null until verified provider markets are collected.'
     });
