@@ -9,7 +9,7 @@ test('manual FREE publication rejects started fixtures and stale odds',()=>{
   const end=source.indexOf("if(endpoint==='admin-stats-legacy')",start);
   assert.ok(start>=0&&end>start,'manual FREE publication route must exist');
   const route=source.slice(start,end);
-  assert.ok(route.includes('.filter(isUpcomingVerifiedSelection)'), 'manual publishing must enforce future kickoff and six-hour odds freshness');
+  assert.ok(route.includes('games.some(g=>!isUpcomingVerifiedSelection(g))'), 'manual publishing must enforce future kickoff and six-hour odds freshness');
   assert.ok(route.includes('Nothing was published.'), 'invalid manual selection must fail closed');
 });
 
