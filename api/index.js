@@ -2010,6 +2010,7 @@ Plan: ${planDef.label}
       if(!Array.isArray(games)||games.length<1||games.length>3) return res.status(400).json({ok:false,error:'FREE slip must contain 1–3 selections'});
       // Require a real decimal price for every leg; never treat missing odds as 1.00.
       if(games.some(g=>!isVerifiedOddsSelection(g))) return res.status(400).json({ok:false,error:'Every FREE selection must include a valid fixture ID, decimal odds, market, bookmaker, odds source and odds timestamp'});
+      if(games.some(g=>!isUpcomingVerifiedSelection(g))) return res.status(400).json({ok:false,error:'Every FREE selection must be an upcoming fixture with odds refreshed within the last six hours. Nothing was published.'});
       const legOdds=games.map(g=>Number(g.odd ?? g.odds));
       if(legOdds.some(o=>!Number.isFinite(o)||o<=1)) return res.status(400).json({ok:false,error:'Every FREE selection must have verified decimal odds greater than 1.00'});
       const calculated=legOdds.reduce((acc,o)=>acc*o,1);
