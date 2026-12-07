@@ -75,7 +75,7 @@ test('scheduled FREE publication is protected by CRON_SECRET and requires comple
 test('Vercel schedules FREE publication after fixture collection',()=>{
   const config=JSON.parse(readFileSync(new URL('../vercel.json',import.meta.url),'utf8'));
   assert.ok(config.crons.some(c=>c.path.includes('collect-fixtures')&&c.schedule==='0 8 * * *'));
-  assert.ok(config.crons.some(c=>c.path.includes('publish-free-slip')&&c.schedule==='0 11 * * *'));
+  assert.ok(config.crons.some(c=>c.path.includes('publish-free-slip')&&c.schedule==='10 10 * * *'));
 });
 
 
@@ -100,4 +100,14 @@ test('stale or started legacy pools do not block fallback to the current fixture
   assert.match(poolLoader,/cand\.some\(isUpcomingVerifiedSelection\)/,'primary pools must contain a currently eligible selection before short-circuiting');
   assert.match(poolLoader,/games_pool[\s\S]*?cand\.some\(isUpcomingVerifiedSelection\)/,'legacy games_pool must not block cache fallback with stale or started fixtures');
   assert.match(poolLoader,/fixture_cache/,'fixture cache must remain the next fallback source');
+});
+
+
+test('FREE slip cache loader checks the next calendar date for pre-match odds',()=>{
+  const start=source.indexOf('async function fetchPoolForDate');
+  const end=source.indexOf('function isVerifiedOddsSelection',start);
+  const loader=source.slice(start,end);
+  assert.match(loader,/const nextDate=new Date\(Date\.UTC\(year,month-1,day\+1\)\)/);
+  assert.match(loader,/for\(const cacheDate of \[dateStr,nextDate\]\)/);
+  assert.match(loader,/fixture_cache\?date=eq\.\$\{cacheDate\}/);
 });
