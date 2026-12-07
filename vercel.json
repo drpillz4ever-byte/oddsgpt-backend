@@ -3,7 +3,7 @@
   "crons": [
     {
       "path": "/api/index?endpoint=collect-fixtures",
-      "schedule": "0 8 * * *"
+      "schedule": "0 10 * * *"
     },
     {
       "path": "/api/index?endpoint=publish-free-slip",
