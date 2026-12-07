@@ -30,3 +30,33 @@ test('manual FREE publication still enforces 1.50–2.00 combined odds and maxim
   assert.match(route,/games\.length<1\|\|games\.length>3/);
   assert.match(route,/combined<1\.5\|\|combined>2\.0/);
 });
+
+test('fixture collection reports any provider failure as an HTTP error even when another sport is skipped',()=>{
+  const start=source.indexOf("if(endpoint==='collect-fixtures')");
+  const end=source.indexOf("// Scheduled shared FREE-slip publication",start);
+  assert.ok(start>=0&&end>start,'fixture collection route must exist');
+  const route=source.slice(start,end);
+  assert.ok(route.includes('failures>0?502:200'), 'any failed provider collection must produce a non-2xx response for cron monitoring');
+  assert.ok(route.includes('results,providerUsage'), 'collector response must retain per-provider diagnostic details');
+});
+
+test('fixture summary exposes reasons why bookmaker markets cannot be used for the FREE slip',()=>{
+  const start=source.indexOf("if(endpoint==='fixture-summary')");
+  const end=source.indexOf("if(endpoint==='cached-fixtures')",start);
+  assert.ok(start>=0&&end>start,'fixture summary route must exist');
+  const route=source.slice(start,end);
+  assert.ok(route.includes('marketsEligibleForFreeSlip'), 'summary must count eligible odds markets');
+  assert.ok(route.includes('rejectionReasons'), 'summary must identify why markets were rejected');
+  assert.ok(route.includes('latestCollectedAt'), 'summary must expose the latest cache collection time');
+  assert.ok(route.includes('eligibleSample')&&route.includes('rejectedSample'), 'summary must include safe sample diagnostics');
+});
+
+test('FREE-slip eligibility diagnostics distinguish missing, stale, started and out-of-range odds',()=>{
+  const start=source.indexOf('function freeSlipEligibilityReason(');
+  const end=source.indexOf('function calculateCombinedOdds',start);
+  assert.ok(start>=0&&end>start,'FREE eligibility diagnostics helper must exist');
+  const helper=source.slice(start,end);
+  for(const reason of ['missing_decimal_odds','stale_cached_odds','fixture_already_started','odds_older_than_six_hours','odds_outside_free_range']){
+    assert.ok(helper.includes("'"+reason+"'"), 'missing diagnostic reason '+reason);
+  }
+});
