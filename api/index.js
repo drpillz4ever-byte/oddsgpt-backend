@@ -799,12 +799,13 @@ export default async function handler(req, res){
             });
           }
         }
+        const eligibleCount=marketCandidates.filter(g=>!freeSlipEligibilityReason(g)).length;
         const latestCollectedAt=rows.map(row=>row.collected_at).filter(Boolean).sort().at(-1)||null;
         summary.push({
           date,sport,fixtureCount:fixtures.length,fixturesWithOdds,
           fixturesWithFreshOdds,fixturesWithStaleOdds,
           fixturesWithoutOdds:staleOrMissingOdds,marketCount,
-          marketsEligibleForFreeSlip:Object.values(rejectionReasons).reduce((n)=>n,0)===0?eligibleMarkets.length:marketCandidates.filter(g=>!freeSlipEligibilityReason(g)).length,
+          marketsEligibleForFreeSlip:eligibleCount,
           marketsRejected:marketCandidates.length-marketCandidates.filter(g=>!freeSlipEligibilityReason(g)).length,
           rejectionReasons,latestCollectedAt,
           bookmakerCount:bookmakerSet.size,bookmakers:[...bookmakerSet].sort(),
