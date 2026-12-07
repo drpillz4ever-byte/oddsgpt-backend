@@ -7,7 +7,7 @@
     },
     {
       "path": "/api/index?endpoint=publish-free-slip",
-      "schedule": "0 11 * * *"
+      "schedule": "10 10 * * *"
     }
   ]
 }
