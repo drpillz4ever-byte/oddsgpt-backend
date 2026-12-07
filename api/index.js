@@ -322,10 +322,18 @@ async function fetchPoolForDate(dateStr){
     // Do not let an old legacy pool block the current fixture cache.
     if(Array.isArray(cand) && cand.length && cand.some(isUpcomingVerifiedSelection)) return cand;
   }
-  // Read the scheduled collector cache before making any provider request.
-  const cached=await supaGet(`fixture_cache?date=eq.${dateStr}&sport=eq.football&select=fixture&order=collected_at.asc`);
-  if(Array.isArray(cached)&&cached.length){
-    return cached.flatMap(row=>{
+  // Pre-match odds may be published 1–14 days before kickoff. Check the
+  // business date first, then the next calendar date so today's FREE slip can
+  // use a genuinely upcoming fixture when same-day odds are unavailable.
+  const [year,month,day]=String(dateStr).split('-').map(Number);
+  const nextDate=new Date(Date.UTC(year,month-1,day+1)).toISOString().slice(0,10);
+  const cachedRows=[];
+  for(const cacheDate of [dateStr,nextDate]){
+    const cached=await supaGet(`fixture_cache?date=eq.${cacheDate}&sport=eq.football&select=fixture&order=collected_at.desc`);
+    if(Array.isArray(cached)&&cached.length) cachedRows.push(...cached);
+  }
+  if(cachedRows.length){
+    return cachedRows.flatMap(row=>{
       const f=row.fixture||{};
       if(!f.provider_fixture_id||!f.home||!f.away) return [];
       const base={id:f.provider_fixture_id,provider:f.provider,sport:'football',home:f.home,away:f.away,league:f.league||'',time:f.kickoff||'',status:f.status||'NS',league_id:f.league_id,home_id:f.home_id,away_id:f.away_id,country:f.country||''};
