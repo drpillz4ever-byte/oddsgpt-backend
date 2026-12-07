@@ -1221,8 +1221,13 @@ Plan: ${planDef.label}
     const txnId=b.txnId||b.transactionId||genTxnId14();
     const payId=genPayId();
     const reference=`ODD-${Date.now()}-${Math.random().toString(36).slice(2,6).toUpperCase()}`;
-    // Save pending payment
-    await supaPost(`payments`,{email:user.email, user_id:user.id, plan:planDef.label, amount:planDef.price, reference, payment_id:payId, paystack_transaction_id:txnId, transaction_id:txnId, status:'pending', created_at:new Date().toISOString()});
+    // Persist the account-owned pending payment before contacting Paystack.
+    // Do not hand out a payment reference when the ownership/audit row failed to save.
+    const pendingPayment=await supaFetch('payments',{method:'POST',body:{email:user.email,user_id:user.id,plan:planDef.label,amount:planDef.price,reference,payment_id:payId,paystack_transaction_id:txnId,transaction_id:txnId,status:'pending',created_at:new Date().toISOString()}});
+    if(!pendingPayment.ok||!Array.isArray(pendingPayment.data)||!pendingPayment.data.length){
+      console.error('[PAYMENT] Could not persist pending payment:',pendingPayment.error||'No row returned');
+      return res.status(503).json({ok:false,error:'Payment could not be started safely because the payment record was not saved. Please retry; no payment was initiated.'});
+    }
     if(!process.env.PAYSTACK_SECRET_KEY){
       return res.json({ok:true, reference, paymentId:payId, transactionId:txnId, amount:planDef.price, plan:planDef.label, publicKey:process.env.PAYSTACK_PUBLIC_KEY||'', email:user.email, authorization_url:null, message:'Paystack secret not configured - test mode'});
     }
