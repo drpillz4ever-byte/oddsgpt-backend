@@ -719,7 +719,7 @@ export default async function handler(req, res){
 
   // STATUS
   if(endpoint==='status'){
-    return res.json({ok:true, footballKey:!!process.env.API_FOOTBALL_KEY, basketballKey:!!process.env.API_BASKETBALL_KEY, geminiKey:!!process.env.GEMINI_API_KEY, groqKey:!!process.env.GROQ_API_KEY, paystackKey:!!process.env.PAYSTACK_SECRET_KEY});
+    return res.json({ok:true, footballKey:!!process.env.API_FOOTBALL_KEY, basketballKey:!!process.env.API_BASKETBALL_KEY, geminiKey:!!process.env.GEMINI_API_KEY, groqKey:!!process.env.GROQ_API_KEY, paystackKey:!!process.env.PAYSTACK_SECRET_KEY, cronSecret:!!process.env.CRON_SECRET, supabaseUrl:!!process.env.SUPABASE_URL, supabaseServiceRoleKey:!!process.env.SUPABASE_SERVICE_ROLE_KEY, supabaseAnonKey:!!process.env.SUPABASE_ANON_KEY});
   }
   if(endpoint==='warmup'){ return res.json({ok:true, date:watToday()}); }
 
